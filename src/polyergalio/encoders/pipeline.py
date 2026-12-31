@@ -12,8 +12,9 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-from polyergalio.encoders.encoders import Processor
+from polyergalio.encoders.encoder_types import Processor
 from polyergalio.composite_model import Composite, CompositeNode
+from polyergalio.validation import GraphError
 
 log = logging.getLogger(__name__)
 
@@ -134,7 +135,7 @@ class ProcessorNode(CompositeNode):
 
     @property
     def outputs(self) -> dict:
-        """the processor's metadata entry: output input_dimension, variable names, encoder type"""
+        """the processor's metadata entry: output dimension, variable names, encoder type"""
         (entry,) = self.component.metadata.values()
         return entry
 
@@ -203,11 +204,11 @@ class UniversalPipeline(Composite):
         }
         for name in output_names(processor):
             if name in taken:
-                raise ValueError(f"{name!r} is already produced by node {taken[name]!r}; give the processor another target")
+                raise GraphError(f"{name!r} is already produced by node {taken[name]!r}; give the processor another target")
 
         required, maximum = self.positional_counts(processor.encode)
         if len(sources) < required or (maximum is not None and len(sources) > maximum):
-            raise ValueError(
+            raise GraphError(
                 f"{processor.__class__.__name__}.encode takes {required} to {maximum} "
                 f"columns, got {len(sources)}"
             )

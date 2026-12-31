@@ -8,33 +8,30 @@ clustering controls (plain blobs, non-convex shapes, imbalance/separation,
 noise/outliers, higher dimensionality).
 
 For each scenario this prints a metrics report per mechanism (including the
-Cubic Clustering Criterion), plots the final predicted clusters side by
-side, and writes two GIFs per mechanism set, one subplot per mechanism: how
-its prototypes or centroids evolve over training/growth (animate_growth),
-and how its predicted cluster membership -- i.e. each point's color --
-evolves over the same steps (animate_membership). Both are shown alongside
-being saved, so they can be reviewed without re-running. Saving uses
-matplotlib's own Pillow-backed writer, so no external encoder (e.g. ffmpeg)
-is required. By default both animations only keep every 3rd growth step
-(--stride), which keeps GIF creation quick; pass --stride 1 for every step.
+Cubic Clustering Criterion) and shows:
 
-The plotting and animation support (plot_final_predictions, animate_growth,
-animate_membership) lives in polyergalio.visuals.cluster_visuals, reusable
-outside this script; the generic GIF thin/save helpers underneath those
-live in polyergalio.visuals.animation_visuals.
+    predictions : the true clusters and every mechanism's, side by side
+    matching : how each found cluster lines up with the true ones
+    profiles : what makes a cluster, its mean on every feature in deviations from the overall mean
+    margins : how sure each assignment is, from the distances to the nearest and second nearest cluster mean
 
-Run all scenarios:            python clustering_example.py
-Run specific scenarios:       python clustering_example.py blobs noisy
-Save without showing windows: python clustering_example.py --no-show
-Save into a specific folder:  python clustering_example.py --save-dir out
-Animate every step (slower):  python clustering_example.py --stride 1
+and writes two GIFs, one subplot per mechanism: how its prototypes or centroids evolve over training
+(animate_growth), and how each point's cluster evolves over the same steps (animate_membership). Saving uses
+matplotlib's own Pillow-backed writer, so no external encoder is required.
+
+SCENARIOS_TO_RUN, STRIDE (keep every Nth step in the animations) and ANIMATE set what a run does.
+
+All of it goes into the figures folder.
+
+Run: python clustering_example.py
 """
 
-import argparse
-import os
 import time
 
+import matplotlib.pyplot as plt
 import numpy as np
+
+from example_utilities import FIGURE_FOLDER, show_figures
 from polyergalio.generators import RandomDatasetGenerator
 from polyergalio.models.clustering.centroid_network import CentroidNeuralNetwork
 from polyergalio.models.clustering.cluster_metrics import (
@@ -52,9 +49,10 @@ from polyergalio.visuals.animation_utils import thin_indices
 from polyergalio.visuals.cluster_visuals import (
     animate_growth,
     animate_membership,
-    plot_clusters,
     plot_final_predictions,
 )
+from polyergalio.visuals.figure_utils import colour_scale, panel_grid
+from polyergalio.visuals.visuals_constants import FULL_WIDTH
 
 # --------------- Scenarios ---------------
 # Each scenario is a RandomDatasetGenerator(task="clustering") config,
@@ -103,6 +101,10 @@ SCENARIOS = {
     ),
 }
 
+SCENARIOS_TO_RUN = ("blobs", "shapes", "noisy", "high_dim")
+ANIMATE = True
+STRIDE = 3
+
 MECHANISM_NAMES = ("PLSOM", "GPLSOM", "FreePLSOM", "SOLS", "CentroidNN")
 GRID_DIM = 6  # PLSOM's fixed width/height
 GROW_EPOCHS = 256  # GPLSOM / FreePLSOM
@@ -131,7 +133,7 @@ def report(name, x_data, truth, prediction, elapsed):
 # Each returns (prediction, elapsed, history). history is a list of
 # per-step snapshots -- one per training epoch for the PLSOM family, one per
 # cluster count grown for CentroidNeuralNetwork -- used by animate_growth and
-# animate_membership. Snapshots num_kept by `stride` also carry a cluster
+# animate_membership. Snapshots kept by `stride` also carry a cluster
 # membership ('prediction' for the PLSOM family, 'labels' for CentroidNN).
 
 
@@ -315,72 +317,107 @@ RUNNERS = dict(
 # --------------- Scenario driver ---------------
 
 
-def run_scenario(name, config, seed=123, save_dir=None, show=True, stride=1):
+def cluster_means(x_data, prediction):
+    """Cluster labels in order, and the mean of the rows of each; outliers (label below 0) are left out."""
+    labels = np.unique(prediction[prediction >= 0])
+    return labels, np.stack([x_data[prediction == label].mean(axis=0) for label in labels])
+
+
+def plot_matching(truth, predictions):
+    """Share of every true cluster (rows, outliers last) that landed in each found cluster, one panel per mechanism."""
+    true_labels = sorted(np.unique(truth), key=lambda label: (label < 0, label))
+    figure, axes = panel_grid(len(predictions), columns=3)
+    for axis, (name, prediction) in zip(axes, predictions.items()):
+        found = np.unique(prediction)
+        table = np.array([[np.mean(prediction[truth == t] == f) for f in found] for t in true_labels])
+        image = axis.imshow(table[:, np.argsort(table.argmax(axis=0), kind="stable")], cmap="Greens", vmin=0, vmax=1, aspect="auto")
+        axis.set(title=name, xlabel="found cluster")
+        axis.set_xticks([])
+        axis.set_yticks(range(len(true_labels)), ["outliers" if t < 0 else f"true {t}" for t in true_labels])
+    figure.suptitle("Where each true cluster went; one dark cell per row and column is a perfect match")
+    colour_scale(figure, image, axes, "share of the true cluster")
+    return figure
+
+
+def plot_profiles(x_data, prediction, name):
+    """Mean of every feature within each found cluster, in standard deviations from the overall mean."""
+    labels, means = cluster_means((x_data - x_data.mean(axis=0)) / x_data.std(axis=0), prediction)
+    limit = np.abs(means).max()
+    figure, axis = plt.subplots(figsize=(min(5 + 0.7 * x_data.shape[1], FULL_WIDTH), 1.6 + 0.5 * len(labels)))
+    image = axis.imshow(means, cmap="PRGn", vmin=-limit, vmax=limit, aspect="auto")
+    axis.set_xticks(range(x_data.shape[1]), [f"F{i}" for i in range(x_data.shape[1])])
+    axis.set_yticks(range(len(labels)), [f"{label} ({np.sum(prediction == label)} rows)" for label in labels])
+    axis.set_title(f"{name}: what sets each cluster apart")
+    colour_scale(figure, image, axis, "deviations from the mean")
+    return figure
+
+
+def assignment_margin(x_data, prediction):
+    """(n,) 0 for a point halfway between two cluster means, 1 for one on its own."""
+    _, means = cluster_means(x_data, prediction)
+    if len(means) < 2:
+        return np.ones(len(x_data))
+    distances = np.sort(np.linalg.norm(x_data[:, None] - means[None], axis=-1), axis=1)
+    return 1.0 - distances[:, 0] / np.maximum(distances[:, 1], 1e-12)
+
+
+def plot_margins(x_data, predictions):
+    """The first two features, each point coloured by how clear its assignment is."""
+    figure, axes = panel_grid(len(predictions), columns=3)
+    for axis, (name, prediction) in zip(axes, predictions.items()):
+        points = axis.scatter(x_data[:, 0], x_data[:, 1], c=assignment_margin(x_data, prediction), cmap="viridis", s=10, vmin=0, vmax=1)
+        axis.set_title(name)
+        axis.set_xticks([])
+        axis.set_yticks([])
+    colour_scale(figure, points, axes, "margin")
+    figure.suptitle("How clear each assignment is; dark points sit on a border")
+    return figure
+
+
+def run_scenario(name, config, seed=123, animate=False, stride=1):
+    """
+    Cluster one scenario with every mechanism, print the reports and show the figures.
+
+    Parameters
+    ----------
+    name, config : label and generator arguments
+    animate : also write and open the two GIFs, into the figures folder
+    stride : keep every Nth step in the animations
+    """
     print(f"\n=== scenario: {name} ===")
     gen = RandomDatasetGenerator(random_seed=seed)
     x_data, truth, meta = gen.generate(task="clustering", verbose=True, **config)
     k = config["num_clusters"]
     if x_data.shape[1] > 2:
-        print(
-            f"      ({x_data.shape[1]} features -- plots show the first two dimensions only)"
-        )
+        print(f"      ({x_data.shape[1]} features -- scatter plots show the first two dimensions only)")
 
-    plot_clusters(x_data, truth, meta.get("centroids"))
+    predictions, histories, scores = {}, {}, {}
+    for mechanism in MECHANISM_NAMES:
+        prediction, elapsed, history = RUNNERS[mechanism](x_data, k, stride=stride)
+        report(mechanism, x_data, truth, prediction, elapsed)
+        predictions[mechanism], histories[mechanism] = prediction, history
+        scores[mechanism] = homogeneity(truth, prediction)
 
-    predictions = {}
-    histories = {}
-    for mech_name in MECHANISM_NAMES:
-        prediction, elapsed, history = RUNNERS[mech_name](x_data, k, stride=stride)
-        report(mech_name, x_data, truth, prediction, elapsed)
-        predictions[mech_name] = prediction
-        histories[mech_name] = history
+    best = max(scores, key=scores.get)
+    label = name.replace(", ", "_")
+    figures = {
+        f"{label}_predictions": plot_final_predictions(name, x_data, {"true clusters": truth, **predictions}),
+        f"{label}_matching": plot_matching(truth, predictions),
+        f"{label}_margins": plot_margins(x_data, predictions),
+        f"{label}_profiles": plot_profiles(x_data, predictions[best], best),
+    }
+    if animate:
+        FIGURE_FOLDER.mkdir(exist_ok=True)
+        animate_growth(name, histories, save_path=str(FIGURE_FOLDER / f"clustering_{label}_growth.gif"), stride=stride)
+        animate_membership(name, x_data, histories, save_path=str(FIGURE_FOLDER / f"clustering_{label}_membership.gif"),
+                           stride=stride)
+    show_figures("clustering", figures)
 
-    plot_final_predictions(name, x_data, predictions)
-    growth_path = os.path.join(save_dir, f"{name}_growth.gif") if save_dir else None
-    animate_growth(name, histories, save_path=growth_path, show=show, stride=stride)
-    membership_path = (
-        os.path.join(save_dir, f"{name}_membership.gif") if save_dir else None
-    )
-    animate_membership(
-        name, x_data, histories, save_path=membership_path, show=show, stride=stride
-    )
+
+def main():
+    for name in SCENARIOS_TO_RUN:
+        run_scenario(name, SCENARIOS[name], animate=ANIMATE, stride=STRIDE)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Run clustering scenarios and animate model growth."
-    )
-    parser.add_argument(
-        "scenarios",
-        nargs="*",
-        choices=list(SCENARIOS) or None,
-        default=list(SCENARIOS.keys()),
-        help="which scenarios to run (default: all)",
-    )
-    parser.add_argument(
-        "--save-dir",
-        default="animations",
-        help="folder to write growth animation GIFs into (default: animations)",
-    )
-    parser.add_argument(
-        "--no-show",
-        action="store_true",
-        help="save animations without opening interactive windows",
-    )
-    parser.add_argument(
-        "--stride",
-        type=int,
-        default=1,
-        metavar="N",
-        help="keep every Nth growth step in the animation, fewer frames means faster, smaller GIFs (default: 3, use 1 for every step)",
-    )
-    args = parser.parse_args()
-
-    for scenario_name in args.scenarios:
-        run_scenario(
-            scenario_name,
-            SCENARIOS[scenario_name],
-            save_dir=args.save_dir,
-            show=not args.no_show,
-            stride=args.stride,
-        )
+    main()

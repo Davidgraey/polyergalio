@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 from scipy.io import wavfile
 from scipy.signal import decimate
 
-from polyergalio.encoders.encoders import Processor
+from polyergalio.encoders.encoder_types import Processor
 from polyergalio.models.constants import EPSILON
 from polyergalio.utilities import rolling_windows_nd, standardize_data
 

@@ -1,11 +1,7 @@
-"""Shared helpers for the Streamlit example app."""
+"""Shared helpers for the Streamlit example app: page layout, runs and their results, and editable data."""
 
-import contextlib
-import io
 import os
 import tempfile
-import traceback
-from dataclasses import dataclass, field
 
 import matplotlib
 
@@ -14,22 +10,81 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
+from page_runs import (
+    RESULT_SUFFIX,
+    Block,
+    Result,
+    clear_page,
+    current,
+    page_job,
+    start_job,
+    watch_job,
+)
+
+from polyergalio.visuals.visuals_constants import FULL_WIDTH, READABLE_STYLE
+
+plt.rcParams.update(READABLE_STYLE)
+
+TRANSIENT_KEYS = ("_run", "_regenerate", "_upload", "_button", "_section")
 
 
-@dataclass
-class Result:
-    """Everything one run produced: printed text, figures, tables, images."""
-
-    text: str = ""
-    figures: list = field(default_factory=list)
-    tables: list = field(default_factory=list)
-    images: list = field(default_factory=list)
-    error: str = ""
+ACTIONS_KEY = "page_actions"
+TABLE_KEY = "page_table"
 
 
-current = Result()
-close_figure = plt.close
-layout = {}
+# --------------- pages ---------------
+
+
+def keep_settings() -> None:
+    """Hold every setting while other pages are open; Streamlit drops the state of widgets that are not drawn."""
+    for key in list(st.session_state):
+        if not str(key).endswith(TRANSIENT_KEYS) and "_editor" not in str(key):
+            st.session_state[key] = st.session_state[key]
+
+
+def intro(question: str, idea: str, look_for: list[str]) -> None:
+    """The top of a page: the question it answers, the idea behind it, and what to look for in the results."""
+    st.session_state.pop(ACTIONS_KEY, None)
+    st.markdown(f"#### {question}")
+    idea_column, look_column = st.columns([3, 2])
+    with idea_column.container(border=True):
+        st.markdown(f"**The idea**\n\n{idea}")
+    with look_column.container(border=True):
+        st.markdown("**What to look for**\n\n" + "\n".join(f"- {item}" for item in look_for))
+
+
+def page_sections():
+    """
+    Full-width sections below the introduction, one under the other.
+
+    Returns
+    -------
+    settings, inside and results containers: the controls, closed by the buttons made in action_row; the model and its
+    code; and what a run shows
+    """
+    panel = st.container(border=True)
+    panel.subheader("Settings")
+    settings = panel.container()
+    st.session_state[ACTIONS_KEY] = panel.container(horizontal=True)
+    inside = st.container()
+    results = st.container()
+    results.subheader("Results")
+    return settings, inside, results
+
+
+def setting_row(container, title: str = ""):
+    """A row inside container whose widgets sit side by side and wrap when they run out of width."""
+    if title:
+        container.markdown(f"**{title}**")
+    return container.container(horizontal=True, vertical_alignment="bottom")
+
+
+def action_row():
+    """Where the page's buttons go: the foot of the settings, or right here on a page without sections."""
+    return st.session_state.get(ACTIONS_KEY, st)
+
+
+# --------------- results ---------------
 
 
 def scratch_path(name: str) -> str:
@@ -39,84 +94,99 @@ def scratch_path(name: str) -> str:
     return os.path.join(folder, name)
 
 
-def flush_figures() -> None:
-    """Move open matplotlib figures into the current result."""
-    current.figures.extend(plt.figure(number) for number in plt.get_fignums())
-    close_figure("all")
+def emit_metrics(**values) -> None:
+    """Headline numbers of the current result; underscores in names become spaces."""
+    current().metrics.update({name.replace("_", " "): value for name, value in values.items()})
 
 
-def discard_figures() -> None:
-    """Close open matplotlib figures without keeping them."""
-    close_figure("all")
+def emit_figure(title: str, figure, reading: str = "") -> None:
+    """Add a figure to the current result."""
+    current().blocks.append(Block("figure", title, figure, reading))
 
 
-def emit_table(title: str, frame: pd.DataFrame) -> None:
+def emit_table(title: str, frame: pd.DataFrame, reading: str = "") -> None:
     """Add a table to the current result."""
-    current.tables.append((title, frame))
+    current().blocks.append(Block("table", title, frame, reading))
 
 
-def emit_image(path: str, caption: str) -> None:
+def emit_image(path: str, title: str, reading: str = "") -> None:
     """Add an image file, such as a GIF, to the current result."""
     with open(path, "rb") as handle:
-        current.images.append((caption, handle.read()))
+        current().blocks.append(Block("image", title, handle.read(), reading))
 
 
-def capture(action, *args, **kwargs) -> Result:
-    """
-    Run action, collecting its printed text, figures, tables and images.
+def metric_text(value) -> object:
+    """Three decimals, or three significant digits for a small number."""
+    if not isinstance(value, float):
+        return value
+    return f"{value:.3f}" if value == 0 or abs(value) >= 0.01 else f"{value:.2g}"
 
-    plt.close is disabled while the action runs so figures the library
-    closes itself are still collected.
-    """
-    global current
-    current = Result()
-    close_figure("all")
-    buffer = io.StringIO()
-    plt.close = lambda *args, **kwargs: None
-    try:
-        with contextlib.redirect_stdout(buffer):
-            action(*args, **kwargs)
-    except Exception:
-        current.error = traceback.format_exc()
-    finally:
-        plt.close = close_figure
-    flush_figures()
-    current.text = buffer.getvalue()
-    return current
+
+def show_metrics(metrics: dict) -> None:
+    width = min(max(len(metrics), 4), 6)
+    for start in range(0, len(metrics), width):
+        chosen = list(metrics.items())[start:start + width]
+        for column, (name, value) in zip(st.columns(width), chosen):
+            column.metric(name, metric_text(value))
+
+
+def place_figure(figure) -> None:
+    """Draw a figure as wide as its size asks for, so that text is the same size in all of them."""
+    share = min(1.0, figure.get_figwidth() / FULL_WIDTH)
+    column = st.container() if share > 0.9 else st.columns([share, 1 - share])[0]
+    column.pyplot(figure)
+
+
+def show_figure(figure) -> None:
+    """Render a matplotlib figure and release it."""
+    place_figure(figure)
+    plt.close(figure)
+
+
+def show_block(block: Block) -> None:
+    """Title, how to read it, and the content."""
+    if block.title:
+        st.markdown(f"##### {block.title}")
+    if block.reading:
+        st.caption(block.reading)
+    if block.kind == "table":
+        st.dataframe(block.content)
+    elif block.kind == "image":
+        st.image(block.content)
+    else:
+        place_figure(block.content)
 
 
 def show_result(result: Result) -> None:
-    """Render a stored result."""
+    """Render a stored result: numbers, then figures and tables, then the log."""
     if result.error:
         st.error("The run failed.")
         st.code(result.error)
+    show_metrics(result.metrics)
+    for block in result.blocks:
+        show_block(block)
     if result.text:
-        st.code(result.text, language="text")
-    for title, frame in result.tables:
-        st.caption(title)
-        st.dataframe(frame)
-    for figure in result.figures:
-        st.pyplot(figure)
-    for caption, data in result.images:
-        st.image(data, caption=caption)
+        with st.expander("Printed log"):
+            st.code(result.text, language="text")
 
 
 def run_panel(key: str, action, *args, label: str = "Run", **kwargs) -> None:
-    """A run button plus the last stored result for key."""
-    slot = f"{key}_result"
-    if layout.pop("run", st).button(label, key=f"{key}_run"):
-        with st.spinner("Running"):
-            st.session_state[slot] = capture(action, *args, **kwargs)
-    if slot in st.session_state:
-        show_result(st.session_state[slot])
+    """A run button, the progress of the run it starts, and the last result for key."""
+    job = page_job()
+    busy = job is not None and job.key != key
+    if action_row().button(label, key=f"{key}_run", type="primary", disabled=busy, help="Another run is going on." if busy else None):
+        start_job(key, action, *args, **kwargs)
+        job = page_job()
+    result = st.session_state.get(key + RESULT_SUFFIX)
+    if job is not None and job.key == key:
+        watch_job()
+    elif result is not None:
+        show_result(result)
+    else:
+        st.caption(f"Nothing yet. Press {label} above.")
 
 
-def show_diagram(figure, width: int = 300) -> None:
-    """Render a diagram figure as a small fixed-width image and release it."""
-    buffer = io.BytesIO()
-    figure.savefig(buffer, format="png", dpi=150, bbox_inches="tight")
-    plt.close(figure)
-    st.image(buffer.getvalue(), width=width)
+# --------------- data ---------------
 
 
 def edit_table(
@@ -128,7 +198,8 @@ def edit_table(
     disabled: list = None,
 ):
     """
-    Generated data in an editable table, with optional CSV upload.
+    Generated data in an editable table, with optional CSV upload. Edits survive a visit to another page; new data clears
+    the page's results.
 
     Parameters
     ----------
@@ -146,35 +217,42 @@ def edit_table(
     """
     state = st.session_state
     frame_key, meta_key, version_key = f"{key}_frame", f"{key}_meta", f"{key}_version"
+    generated_key, edited_key = f"{key}_generated", f"{key}_edited"
+
+    if state.get(TABLE_KEY, key) != key:
+        clear_page()
+    state[TABLE_KEY] = key
 
     def load(frame, meta):
-        state[frame_key] = frame
+        clear_page()
+        state[frame_key] = state[generated_key] = frame
         state[meta_key] = meta
         state[version_key] = state.get(version_key, 0) + 1
 
+    table = st.expander("Edit data, or upload your own" if allow_upload else "Edit data")
     if allow_upload:
-        upload = st.file_uploader("Upload a CSV to replace the table", type="csv", key=f"{key}_upload")
+        upload = table.file_uploader("Upload a CSV to replace the table", type="csv", key=f"{key}_upload")
         if upload is not None:
             upload_id = (upload.name, upload.size)
             if state.get(f"{key}_upload_id") != upload_id:
                 state[f"{key}_upload_id"] = upload_id
                 load(pd.read_csv(upload), None)
-    table = st.expander("Edit data")
-    regenerate_column, run_column, _ = st.columns([1, 1, 3])
-    layout["run"] = run_column
-    regenerate = regenerate_column.button("Regenerate", key=f"{key}_regenerate")
+    regenerate = action_row().button("Regenerate data", key=f"{key}_regenerate")
     if regenerate or key + "_signature" not in state or state[key + "_signature"] != signature:
         state[key + "_signature"] = signature
         load(*generate())
+    elif edited_key in state and f"{key}_editor_{state[version_key]}" not in state:
+        state[frame_key] = state[edited_key]
+        state[version_key] += 1
 
-    original = state[frame_key]
     with table:
         edited = st.data_editor(
-            original,
+            state[frame_key],
             num_rows="dynamic" if dynamic_rows else "fixed",
             disabled=disabled or False,
             key=f"{key}_editor_{state[version_key]}",
             height=280,
         )
-    unchanged = state[meta_key] is not None and edited.reset_index(drop=True).equals(original.reset_index(drop=True))
+    state[edited_key] = edited
+    unchanged = state[meta_key] is not None and edited.reset_index(drop=True).equals(state[generated_key].reset_index(drop=True))
     return edited, state[meta_key], unchanged

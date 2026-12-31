@@ -1,8 +1,9 @@
 
 from polyergalio.models.layers.model_heads.prediction_heads import (
     LowRankBottleNeck,
-    DecisionHead
+    DecisionBlock
 )
+from polyergalio.models.layers.model_heads.causal_generator import CausalGeneratorBlock
 
 # TODO: move this elsewhere
 from polyergalio.models.layers.model_heads.decision_utilities import (

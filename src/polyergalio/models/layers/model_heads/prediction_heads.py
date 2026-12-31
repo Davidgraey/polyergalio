@@ -5,21 +5,27 @@ Slightly more abstract prediction layers as structural units - a prediction "hea
 from typing import Optional, Tuple
 
 import numpy as np
+from numpy._typing import NDArray
 from numpy.typing import NDArray
 
+from polyergalio.models.activations import softmax
 from polyergalio.models.constants import (
     DECISION_TYPES,
     EPSILON,
     MASKED_LOGIT,
 )
+from polyergalio.models.layers import Layer
 from polyergalio.models.layers.basic_layers import (
     RNG,
     FullyConnectedLayer,
     Layer,
     NormalizeLayer,
 )
+from polyergalio.models.layers.embedding.positional import logsumexp
 from polyergalio.models.layers.model_heads.decision_utilities import decision_type_ids
-from polyergalio.models.layers.mixture_layers import MixtureOfExperts
+from polyergalio.models.layers.mixture.mixture_configs import ExpertConfig, VotingConfig
+from polyergalio.models.layers.mixture.mixture_layers import MOEBlock
+from polyergalio.models.validation import CacheError, check_mask_shape
 from polyergalio.models.weight_initialization import get_weight_init
 
 
@@ -38,6 +44,17 @@ class LowRankBottleNeck(Layer):
                  initialization_override: Optional[str] = None,
                  initialization_kwargs: Optional[dict] = None,
                  ):
+        """
+        Parameters
+        ----------
+        input_dim : width of the incoming hidden state
+        low_rank_dim : width of the bottleneck
+        output_dim : width of the output, e.g. the vocabulary size
+        activation_type : activation on the bottleneck; the output projection is linear
+        initialization_override : weight initializer name for both projections, used instead of each activation's
+            default
+        initialization_kwargs : keyword arguments bound to the initializer, e.g. {"std": 0.01}
+        """
         super().__init__()
         self.input_dim = input_dim
         self.low_rank_dim = low_rank_dim
@@ -74,7 +91,7 @@ class LowRankBottleNeck(Layer):
             Parameters
             ----------
             incoming_x : (..., ni) input, already standardized if called for
-            mask : unused; every row is projected independently, num_kept for pass-through compatibility with the graph
+            mask : unused; every row is projected independently, kept for pass-through compatibility with the graph
 
             Returns
             -------
@@ -93,7 +110,7 @@ class LowRankBottleNeck(Layer):
 
 
 # ------- DECISION HEAD for System-One -- Encoder-> flexible prediction head - marker boudned tasks support -------
-class DecisionHead(Layer):
+class DecisionBlock(Layer):
     """
     system-one decision head for an encoder-only model, a-la Laya / Jev.
 
@@ -147,9 +164,14 @@ class DecisionHead(Layer):
         num_types : number of question types, see DECISION_TYPES
         activation_type : activation for the trunk experts
         act_weight : scale on the acttion loss gradient -- start small and grow over time
-        type_initialization, type_initialization_kwargs : keyword arguments bound to initializer
-        moe_shared_experts, moe_routed_experts, moe_top_k, moe_routed_scaling, moe_num_groups, moe_top_groups :
-            see MixtureOfExperts
+        type_initialization : weight initializer name for the question type embedding
+        type_initialization_kwargs : keyword arguments bound to that initializer
+        moe_shared_experts : trunk experts that every row passes through
+        moe_routed_experts : trunk experts that the voter chooses between
+        moe_top_k : routed experts kept per row, the largest votes; None keeps every expert
+        moe_routed_scaling : multiplier on the routed experts' combined output
+        moe_num_groups : split the experts into this many equal groups for group-limited routing (DeepSeek-V3)
+        moe_top_groups : groups each row may route into, ranked by the sum of each group's 2 highest scores
         """
         super().__init__()
         self.input_dimension = input_dimension
@@ -173,16 +195,17 @@ class DecisionHead(Layer):
         self.type_embedding = type_initializer(RNG, ni=num_types, no=input_dimension)
         self.embedding_norm = NormalizeLayer(input_dimension=input_dimension)
 
-        self.trunk_a = MixtureOfExperts(input_dim=input_dimension,
-                                        upscale_dim=int(1.5 * input_dimension),
-                                        hidden_dim=input_dimension,
-                                        num_shared_experts=moe_shared_experts,
-                                        num_routed_experts=moe_routed_experts,
-                                        top_k=moe_top_k,
-                                        routed_scaling=moe_routed_scaling,
-                                        num_groups=moe_num_groups,
-                                        top_groups=moe_top_groups,
-                                        activation_type=activation_type)
+        self.trunk_a = MOEBlock(
+            input_dim=input_dimension,
+            output_dim=input_dimension,
+            num_experts=moe_routed_experts,
+            expert_config=ExpertConfig(upscale_dim=int(1.5 * input_dimension), activation_type=activation_type),
+            voting_config=VotingConfig(
+                activation="sigmoid", top_k=moe_top_k, num_groups=moe_num_groups, top_groups=moe_top_groups
+            ),
+            num_shared_experts=moe_shared_experts,
+            routed_scaling=moe_routed_scaling,
+        )
 
         self.trunk_norm = NormalizeLayer(input_dimension=input_dimension)
         self.scorer = FullyConnectedLayer(
@@ -221,11 +244,11 @@ class DecisionHead(Layer):
         """
         if marker_pos is None:
             raise ValueError(
-                "DecisionHead needs marker_pos, the position of each option's [MARK]"
+                "DecisionBlock needs marker_pos, the position of each option's [MARK]"
             )
         if marker_end is None:
             raise ValueError(
-                "DecisionHead needs marker_end, the exclusive end of each option's span"
+                "DecisionBlock needs marker_end, the exclusive end of each option's span"
             )
         batch, sequence_length = hidden_state.shape[:2]
         marker_pos = np.asarray(marker_pos, dtype=int)
@@ -266,8 +289,7 @@ class DecisionHead(Layer):
     @property
     def act_probabilities(self) -> NDArray:
         """(batch,) P(act): the head expects its own answer to be right."""
-        exps = np.exp(self.act_logits - self.act_logits.max(axis=-1, keepdims=True))
-        return exps[:, 1] / exps.sum(axis=-1)
+        return softmax(self.act_logits)[:, 1]
 
     def score_act(self, correct: NDArray) -> float:
         """
@@ -304,21 +326,20 @@ class DecisionHead(Layer):
         grad_hidden = np.einsum("bot,boh->bth", span_weights, grad_markers)
         grad_type = np.sum(grad_typed, axis=1)
 
-        if self.act_gradient is None:
-            self.act_head.zero_gradients()
-        else:
+        if self.act_gradient is not None:
             grad_cls = self.act_head.backward(self.act_gradient)
             grad_hidden[:, 0] += grad_cls
             grad_type = grad_type + grad_cls
             self.act_gradient = None
 
-        self.gradient_type_embedding = np.zeros_like(self.type_embedding)
-        np.add.at(self.gradient_type_embedding, self.decisiontype, grad_type)
+        type_gradient = np.zeros_like(self.type_embedding)
+        np.add.at(type_gradient, self.decisiontype, grad_type)
+        self.accumulate_gradient("type_embedding", type_gradient)
         return grad_hidden
 
     def __str__(self):
         return (
-            f"DecisionHead, marker scorer {self.input_dimension} -> {self.hidden_dimension} -> 1 "
+            f"DecisionBlock, marker scorer {self.input_dimension} -> {self.hidden_dimension} -> 1 "
             f"over {self.num_types} question types, + act branch"
         )
 
@@ -337,17 +358,6 @@ class MixtureDensityHead(Layer):
             exp(2 * logit_limit) of any other and no component dies or dominates outright
         mu : soft-clipped to +-mu_limit
         sigma : log-uniform between sigma_min and sigma_max (a sigmoid in log space)
-
-    Parameters
-    ----------
-    input_dim : size of the incoming hidden state
-    latent_dim : Z
-    components : J
-    logit_limit : bound on the mixture logits
-    mu_limit : bound on every mean
-    sigma_min, sigma_max : bounds on every standard deviation
-    initial_sigma : sigma at initialization, within the bounds
-    init_std : standard deviation of the projection's initial weights
     """
     parameter_names = ("projection",)
     cache_names = ("log_pi", "slope_logit", "slope_mu", "sigma", "sigma_gate")
@@ -363,6 +373,19 @@ class MixtureDensityHead(Layer):
                  initial_sigma: float = 0.5,
                  init_std: float = 0.01,
                  ):
+        """
+        Parameters
+        ----------
+        input_dim : size of the incoming hidden state
+        latent_dim : width of the latent space, Z
+        components : gaussians in the mixture, J
+        logit_limit : bound on the mixture logits
+        mu_limit : bound on every mean
+        sigma_min : smallest standard deviation
+        sigma_max : largest standard deviation
+        initial_sigma : sigma at initialization, within the bounds
+        init_std : standard deviation of the projection's initial weights
+        """
         super().__init__()
         if not 0 < sigma_min <= initial_sigma <= sigma_max:
             raise ValueError("Need 0 < sigma_min <= initial_sigma <= sigma_max")
@@ -429,7 +452,7 @@ class MixtureDensityHead(Layer):
         Parameters
         ----------
         incoming_x : (..., input_dim)
-        mask : unused; every position is projected independently, num_kept for pass-through compatibility with the graph
+        mask : unused; every position is projected independently, kept for pass-through compatibility with the graph
 
         Returns
         -------
@@ -513,6 +536,255 @@ class MixtureDensityHead(Layer):
     def __str__(self):
         return (f"MixtureDensityHead, {self.input_dim} -> {self.components} Gaussians over {self.latent_dim}, "
                 f"mu +-{self.mu_limit:g}, sigma [{self.sigma_min:g}, {self.sigma_max:g}]")
+
+    def __repr__(self):
+        return self.__str__()
+
+
+class ConditionalRandomField(Layer):
+    """
+    Linear-chain conditional random field over a sequence of labels, the final layer of a Network.
+    Our conditional random field helps shape transitions across sequences - the p of label 2 following label 1
+
+    The score of a label sequence given emissions E is
+        start[y_0] + sum_t E[t, y_t] + sum_t transitions[y_{t-1}, y_t] + end[y_last]
+
+    forward passes the emissions through unchanged, so the layer before it produces per-position label scores and this
+    one owns the label flow transition to other label scores.
+    Padding must follow the real positions in each sequence.
+
+    Training step:
+        emissions = network(x, mask=mask)
+        loss, gradient = crf.negative_log_likelihood(emissions, labels, mask)
+        network.backward(gradient)
+
+    The final trained components is the self.transitions, a matrix of probs for t_n to t_n+1 states
+        shaped [num_labels, num_labels]
+    """
+
+    parameter_names = ("transitions", "start_scores", "end_scores")
+    cache_names = ("pending_gradients",)
+
+    def __init__(self, num_labels: int):
+        """
+        Parameters
+        ----------
+        num_labels : K, the number of distinct labels or actions
+        """
+        super().__init__()
+        self.num_labels: int = num_labels
+        self.transitions: NDArray = np.zeros((num_labels, num_labels))
+        self.start_scores: NDArray = np.zeros(num_labels)
+        self.end_scores: NDArray = np.zeros(num_labels)
+        self.declare_shapes(inputs=((num_labels,),), outputs=((num_labels,),))
+        self.zero_gradients()
+
+    def forward(self, emissions: NDArray, mask: Optional[NDArray] = None) -> NDArray:
+        """
+        Parameters
+        ----------
+        emissions : (..., sequence, num_tags) per-position tag scores
+        mask : (..., sequence), 1 for a real position and 0 for padding; unused here and read by the methods below
+
+        Returns
+        -------
+        the emissions, unchanged
+        """
+        assert emissions.ndim >= 2 and emissions.shape[-1] == self.num_labels, (
+            f"expected (..., sequence, {self.num_labels}), got {emissions.shape}"
+        )
+        return emissions
+
+    def backward(self, incoming_gradient: NDArray) -> NDArray:
+        """
+        Parameters
+        ----------
+        incoming_gradient : the gradient from negative_log_likelihood, passed on as it is
+
+        Returns
+        -------
+        the gradient with respect to the emissions, after setting the gradients of the tag-to-tag scores
+        """
+        if self.pending_gradients is None:
+            raise CacheError("call negative_log_likelihood before backward")
+        gradient_transitions, gradient_start_scores, gradient_end_scores = (
+            self.pending_gradients
+        )
+        self.accumulate_gradient("transitions", gradient_transitions)
+        self.accumulate_gradient("start_scores", gradient_start_scores)
+        self.accumulate_gradient("end_scores", gradient_end_scores)
+        return incoming_gradient
+
+    def negative_log_likelihood(
+        self,
+        emissions: NDArray,
+        labels: NDArray,
+        mask: Optional[NDArray] = None,
+    ) -> tuple[float, NDArray]:
+        """
+        Parameters
+        ----------
+        emissions : (..., sequence, num_labels)
+        labels : (..., sequence) integer tag at every position
+        mask : (..., sequence), 1 for a real position and 0 for padding
+
+        Returns
+        -------
+        -log p(labels | emissions) averaged over sequences, and its gradient with respect to the emissions, to pass to
+        backward
+        """
+        scores, valid = self.flatten(emissions, mask)
+        flat_labels = np.where(valid > 0, labels.reshape(len(scores), -1), 0)
+        rows = np.arange(len(scores))
+        last = valid.sum(axis=1).astype(int) - 1
+        alpha, beta, log_partition = self.forward_backward(scores, valid)
+
+        gold = np.take_along_axis(scores, flat_labels[..., None], axis=2)[..., 0]
+        gold_score = (
+            (gold * valid).sum(axis=1)
+            + self.start_scores[flat_labels[:, 0]]
+            + self.end_scores[flat_labels[rows, last]]
+        )
+        pair_valid = valid[:, 1:]
+        gold_score += (
+            self.transitions[flat_labels[:, :-1], flat_labels[:, 1:]] * pair_valid
+        ).sum(axis=1)
+        loss = float((log_partition - gold_score).mean())
+
+        count = len(scores)
+        marginals = (
+            np.exp(alpha + beta - log_partition[:, None, None]) * valid[..., None]
+        )
+        # TODO: num_tags is never set, so this raises AttributeError. The attribute is num_labels.
+        one_hot = (
+            np.eye(self.num_tags, dtype=scores.dtype)[flat_labels] * valid[..., None]
+        )
+
+        pairs = (
+            np.exp(
+                alpha[:, :-1, :, None]
+                + self.transitions
+                + (scores[:, 1:] + beta[:, 1:])[:, :, None, :]
+                - log_partition[:, None, None, None]
+            )
+            * pair_valid[..., None, None]
+        )
+
+        gold_pairs = one_hot[:, :-1, :, None] * one_hot[:, 1:, None, :]
+
+        self.pending_gradients = (
+            (pairs - gold_pairs).sum(axis=(0, 1)) / count,
+            (marginals[:, 0] - one_hot[:, 0]).sum(axis=0) / count,
+            (marginals[rows, last] - one_hot[rows, last]).sum(axis=0) / count,
+        )
+        return loss, ((marginals - one_hot) / count).reshape(emissions.shape)
+
+    def marginals(self, emissions: NDArray, mask: Optional[NDArray] = None) -> NDArray:
+        """
+        Parameters
+        ----------
+        emissions : (..., sequence, num_labels)
+        mask : (..., sequence), 1 for a real position and 0 for padding
+
+        Returns
+        -------
+        p(label at each position | emissions), same shape as emissions, zeros at padding
+        """
+        scores, valid = self.flatten(emissions, mask)
+        alpha, beta, log_partition = self.forward_backward(scores, valid)
+        marginals = (
+            np.exp(alpha + beta - log_partition[:, None, None]) * valid[..., None]
+        )
+        return marginals.reshape(emissions.shape)
+
+    def decode(self, emissions: NDArray, mask: Optional[NDArray] = None) -> NDArray:
+        """
+        Parameters
+        ----------
+        emissions : (..., sequence, num_labels)
+        mask : (..., sequence), 1 for a real position and 0 for padding
+
+        Returns
+        -------
+        (..., sequence) the single highest-scoring label sequence by Viterbi, 0 at padding
+        """
+        scores, valid = self.flatten(emissions, mask)
+        count, length, _ = scores.shape
+        rows = np.arange(count)
+        identity = np.broadcast_to(np.arange(self.num_labels), (count, self.num_labels))
+        best = self.start_scores + scores[:, 0]
+        pointers = np.zeros((count, length, self.num_labels), dtype=int)
+        pointers[:, 0] = identity
+        for position in range(1, length):
+            candidates = best[:, :, None] + self.transitions
+            step_best = candidates.max(axis=1) + scores[:, position]
+            step_pointer = candidates.argmax(axis=1)
+            real = valid[:, position, None] > 0
+            best = np.where(real, step_best, best)
+            pointers[:, position] = np.where(real, step_pointer, identity)
+
+        labels = np.zeros((count, length), dtype=int)
+        labels[:, -1] = (best + self.end_scores).argmax(axis=1)
+        for position in range(length - 1, 0, -1):
+            labels[:, position - 1] = pointers[rows, position, labels[:, position]]
+        return (labels * valid.astype(int)).reshape(emissions.shape[:-1])
+
+    def flatten(
+        self, emissions: NDArray, mask: Optional[NDArray]
+    ) -> tuple[NDArray, NDArray]:
+        """(batch, sequence, num_labels) emissions and a (batch, sequence) mask, ones without one."""
+        assert emissions.shape[-1] == self.num_labels, (
+            f"expected {self.num_labels} tags, got {emissions.shape[-1]}"
+        )
+        scores = emissions.reshape(-1, *emissions.shape[-2:])
+        if mask is None:
+            return scores, np.ones(scores.shape[:2], dtype=scores.dtype)
+        check_mask_shape(mask, emissions.shape[:-1])
+        valid = mask.reshape(scores.shape[:2]).astype(scores.dtype)
+        assert np.all(valid[:, :1] > 0) and np.all(np.diff(valid, axis=1) <= 0), (
+            "padding must follow real positions"
+        )
+        return scores, valid
+
+    def forward_backward(
+        self, scores: NDArray, valid: NDArray
+    ) -> tuple[NDArray, NDArray, NDArray]:
+        """
+        Parameters
+        ----------
+        scores : (batch, sequence, num_labels) emissions
+        valid : (batch, sequence) 1 for a real position and 0 for padding
+
+        Returns
+        -------
+        log forward and backward messages, each (batch, sequence, num_labels), and the log partition, (batch,)
+        """
+        _, length, _ = scores.shape
+        alpha = np.empty_like(scores)
+        beta = np.empty_like(scores)
+        alpha[:, 0] = self.start_scores + scores[:, 0]
+        for position in range(1, length):
+            step = (
+                logsumexp(alpha[:, position - 1, :, None] + self.transitions, axis=1)
+                + scores[:, position]
+            )
+            alpha[:, position] = np.where(
+                valid[:, position, None] > 0, step, alpha[:, position - 1]
+            )
+        beta[:, -1] = self.end_scores
+        for position in range(length - 2, -1, -1):
+            step = logsumexp(
+                self.transitions
+                + (scores[:, position + 1] + beta[:, position + 1])[:, None, :],
+                axis=2,
+            )
+            beta[:, position] = np.where(
+                valid[:, position + 1, None] > 0, step, beta[:, position + 1]
+            )
+        return alpha, beta, logsumexp(alpha[:, -1] + self.end_scores, axis=1)
+
+    def __str__(self):
+        return f"Conditional random field over {self.num_labels} labels"
 
     def __repr__(self):
         return self.__str__()

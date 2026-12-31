@@ -13,6 +13,8 @@ import polyergalio.models.activations as activations
 from polyergalio.base_model import BasalEstimator
 from polyergalio.models.constants import EPSILON
 from polyergalio.models.weight_initialization import get_weight_init
+from polyergalio.models.utilities import reduce_to_shape
+from polyergalio.models.validation import check_range
 from polyergalio.utilities import init_standardize, standardize, unstandardize, update_running_standardize
 
 RNG = np.random.default_rng()
@@ -31,6 +33,19 @@ class Layer(BasalEstimator, ABC):
         super().__init__()
         for name in self.cache_names:
             setattr(self, name, None)
+
+    def accumulate_gradient(self, name: str, new_gradient: NDArray) -> None:
+        """
+        Add new_gradient to gradient_<name>, or set it when that is None.
+
+        Parameters
+        ----------
+        name : parameter name, e.g. "weights"
+        new_gradient : gradient from the current backward pass
+        """
+        gradient_name = f"gradient_{name}"
+        gradient = getattr(self, gradient_name)
+        setattr(self, gradient_name, new_gradient if gradient is None else gradient + new_gradient)
 
 
 class FullyConnectedLayer(Layer):
@@ -86,7 +101,7 @@ class FullyConnectedLayer(Layer):
         ----------
         incoming_x : (..., ni) input, already standardized if called for
         forced_activation : activation name used instead of activation_type
-        mask : unused; every row is projected independently, num_kept for pass-through compatibility with the graph
+        mask : unused; every row is projected independently, kept for pass-through compatibility with the graph
 
         Returns
         -------
@@ -125,10 +140,8 @@ class FullyConnectedLayer(Layer):
         delta = incoming_grad.reshape(-1, incoming_grad.shape[-1])
         delta = derivative(self.output, self.z, delta)
 
-        self.gradient_weights = self.input.T @ delta
-        self.gradient_bias = delta.sum(axis=0, keepdims=True)
-        # self.accumulate_gradient(name="weights", value=self.input.T @ delta)
-        # self.accumulate_gradient(name="bias", value=delta.sum(axis=0, keepdims=True))
+        self.accumulate_gradient("weights", self.input.T @ delta)
+        self.accumulate_gradient("bias", delta.sum(axis=0, keepdims=True))
 
         final_grad = delta @ self.weights.T
         return final_grad.reshape(*self.in_shape[:-1], -1)
@@ -153,7 +166,7 @@ class DropoutLayer(Layer):
         Parameters
         ----------
         dropout_prob : chance each element is zeroed, strictly between 0 and 1
-        use_rescale : scale num_kept elements by 1 / keep_prob, so the expected activation is unchanged
+        use_rescale : scale kept elements by 1 / keep_prob, so the expected activation is unchanged
         """
         super().__init__()
         assert (dropout_prob > 0.0) and (dropout_prob < 1.0)
@@ -172,7 +185,7 @@ class DropoutLayer(Layer):
         Parameters
         ----------
         incoming_x : any shape
-        mask : unused; dropout is applied per element regardless of padding, num_kept for pass-through compatibility
+        mask : unused; dropout is applied per element regardless of padding, kept for pass-through compatibility
             with the graph
 
         Returns
@@ -237,7 +250,7 @@ class NormalizeLayer(Layer):
         Parameters
         ----------
         incoming_x : (..., ni)
-        mask : unused; each position is normalized against only its own features, num_kept for pass-through
+        mask : unused; each position is normalized against only its own features, kept for pass-through
             compatibility with the graph
         """
         in_shape = incoming_x.shape
@@ -255,8 +268,8 @@ class NormalizeLayer(Layer):
         incoming_grad = incoming_grad.reshape(-1, original_shape[-1])
         z = incoming_grad
         if self.shift_scale:
-            self.gradient_shift_beta = np.sum(incoming_grad, axis=0, keepdims=True)
-            self.gradient_scale_gamma = np.sum(incoming_grad * self.x_norm, axis=0, keepdims=True)
+            self.accumulate_gradient("shift_beta", np.sum(incoming_grad, axis=0, keepdims=True))
+            self.accumulate_gradient("scale_gamma", np.sum(incoming_grad * self.x_norm, axis=0, keepdims=True))
             z = incoming_grad * self.scale_gamma
 
         gradient = (1.0 / self.std) * (
@@ -313,7 +326,7 @@ class AdaptiveLayerNorm(Layer):
         ----------
         incoming_x : (batch, ..., ni)
         condition : (batch, nc), or (batch, ..., nc) with each leading axis equal to x's or 1
-        mask : unused; each position is normalized against only its own features, num_kept for pass-through
+        mask : unused; each position is normalized against only its own features, kept for pass-through
             compatibility with the graph
         """
         rows = incoming_x.reshape(-1, self.input_dimension)
@@ -333,10 +346,7 @@ class AdaptiveLayerNorm(Layer):
         """Sum a gradient shaped like x down to the leading shape of the condition, wherever forward broadcast it."""
         if self.shared:
             gradient = gradient.sum(axis=1)
-        for axis, size in enumerate(self.condition.shape[:-1]):
-            if size == 1 and gradient.shape[axis] != 1:
-                gradient = gradient.sum(axis=axis, keepdims=True)
-        return gradient
+        return reduce_to_shape(gradient, (*self.condition.shape[:-1], gradient.shape[-1]))
 
     def backward(self, incoming_grad: NDArray) -> tuple[NDArray, NDArray]:
         """
@@ -390,7 +400,7 @@ class RMSNormLayer(Layer):
         Parameters
         ----------
         incoming_x : (..., ni)
-        mask : unused; each position is normalized against only its own features, num_kept for pass-through
+        mask : unused; each position is normalized against only its own features, kept for pass-through
             compatibility with the graph
         """
         in_shape = incoming_x.shape
@@ -405,7 +415,7 @@ class RMSNormLayer(Layer):
     def backward(self, incoming_grad: NDArray) -> NDArray:
         original_shape = incoming_grad.shape
         grad = incoming_grad.reshape(-1, original_shape[-1])
-        self.gradient_scale_gamma = np.sum(grad * self.x_norm, axis=0, keepdims=True)
+        self.accumulate_gradient("scale_gamma", np.sum(grad * self.x_norm, axis=0, keepdims=True))
 
         z = grad * self.scale_gamma
         gradient = (z - self.x_norm * np.mean(z * self.x_norm, axis=-1, keepdims=True)) / self.rms
@@ -507,7 +517,7 @@ class PersistentMemory(Layer):
         initialization_kwargs : keyword arguments bound to the initializer
         """
         super().__init__()
-        assert memory_tokens >= 0, "memory_tokens must be zero or positive"
+        check_range("memory_tokens", memory_tokens, 0)
         self.memory_tokens = memory_tokens
         self.hidden_dimension = hidden_dimension
         self.initialization = initialization
@@ -526,5 +536,21 @@ class PersistentMemory(Layer):
         return self.get_memory()
 
     def backward(self, incoming_gradient: NDArray) -> None:
-        self.gradient_memory += incoming_gradient
+        self.accumulate_gradient("memory", incoming_gradient)
+
+    def prepend(self, sequence: NDArray) -> NDArray:
+        """(batch, length, width) -> (batch, memory_tokens + length, width), the memory ahead of every row"""
+        memory = np.broadcast_to(self.memory[None], (sequence.shape[0],) + self.memory.shape)
+        return np.concatenate([memory, sequence], axis=1)
+
+    def split_gradient(self, gradient: NDArray) -> NDArray:
+        """
+        Accumulate the memory's share of a gradient shaped like prepend's output, summed over the batch.
+
+        Returns
+        -------
+        the sequence's share, (batch, length, width)
+        """
+        self.backward(gradient[:, : self.memory_tokens].sum(axis=0))
+        return gradient[:, self.memory_tokens :]
 

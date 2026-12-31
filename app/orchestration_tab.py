@@ -1,12 +1,23 @@
-"""Distributed training tab: an orchestrator, local nodes, and one button per orchestrator process."""
+"""Distributed training page: an orchestrator, local nodes, and one button per orchestrator process."""
 
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
-from common import show_diagram
+from common import intro, page_sections, setting_row, show_figure
+from page_runs import keep, on_clear, page_job, report, start_job, watch_job
+from model_view import ModelView, model_sections
 from diagrams import plot_cluster
-from orchestration_example import KEY, PHASES, STARTED_STAGES, Cluster, build_network, hyperparameters
-from polyergalio.visuals.nnet_visuals import plot_network
+from orchestration_example import (
+    KEY,
+    PHASES,
+    STARTED_STAGES,
+    Cluster,
+    build_network,
+    hyperparameters,
+    plot_history,
+    plot_messages,
+)
+from polyergalio.utilities import standardize_data
 from supervised_data import select_data
 
 CLUSTER = "orchestration_cluster"
@@ -28,96 +39,101 @@ def stop_cluster() -> None:
 
 
 def act(label: str, action, *args) -> None:
-    """Run an orchestrator process, keep any error for the next draw, and redraw with the new stage."""
+    """Run an orchestrator process in the background and redraw; the buttons wait until it is done."""
     st.session_state.pop(ERROR, None)
-    try:
-        with st.spinner(label):
-            action(*args)
-    except Exception as error:
-        st.session_state[ERROR] = f"{label} failed: {error}"
+    start_job(label, attempt, label, action, *args)
     st.rerun()
 
 
-def plot_history(history: list) -> plt.Figure:
-    rounds = [entry["round"] for entry in history]
-    fig, axes = plt.subplots(1, 3, figsize=(12, 3))
-    axes[0].plot(rounds, [entry["full_loss"] for entry in history], color="black", label="all data")
-    for node_id in history[-1]["node_loss"]:
-        axes[0].scatter(rounds, [entry["node_loss"].get(node_id) for entry in history], s=10, alpha=0.6, label=node_id)
-    axes[0].set_title("Mean squared error")
-    axes[0].legend(fontsize=7)
-    for node_id in history[-1]["gradient_norm"]:
-        axes[1].plot(rounds, [entry["gradient_norm"].get(node_id) for entry in history], alpha=0.5, label=node_id)
-    axes[1].plot(rounds, [entry["pooled_norm"] for entry in history], color="black", linewidth=2, label="pooled")
-    axes[1].set_title("Gradient norm")
-    axes[1].legend(fontsize=7)
-    axes[2].bar(rounds, [entry["weight_gap"] for entry in history], color="#8338ec")
-    axes[2].set_title("Largest weight difference between nodes")
-    for axis in axes:
-        axis.set_xlabel("Round")
-    fig.tight_layout()
-    return fig
+def attempt(label: str, action, *args) -> None:
+    """Run an orchestrator process, keeping any error for the next draw."""
+    report(0.0, label)
+    try:
+        action(*args)
+    except Exception as error:
+        keep({ERROR: f"{label} failed: {error}"})
+
+
+def start_cluster(num_nodes: int, key: str) -> None:
+    keep({CLUSTER: Cluster(num_nodes, key)})
 
 
 def render() -> None:
-    left, right = st.columns([1, 2])
-    with left:
-        st.write(
-            "An orchestrator dials several node processes on this machine, authenticates with a shared key, sends each "
-            "the model and a shard of data, averages the gradients they return, and sends the pool back so every "
-            "node applies the same update. Discovery finds nodes over a UDP beacon and records them in a roster file. "
-            "A node that drops is redialed, or rediscovered if it moved, and resynced before the next step."
-        )
-        diagram = st.container()
-        st.subheader("Settings")
+    intro(
+        "What do machines say to each other when they train one model?",
+        "Every node holds a full copy of the network. Each round the orchestrator hands out different rows, collects the "
+        "gradients, averages them and sends the average back, so all copies take the same step and never drift apart. "
+        "The nodes here are real servers on this machine, reached over real sockets.",
+        ["Press the buttons one by one before using 'Run rounds': each is one phase of a round.",
+         "Drop a connection or restart a node mid-training, and watch it being brought back to the same weights.",
+         "The gradient figures show why pooling helps: single nodes disagree, their average is steadier."],
+    )
+    controls, inside, results = page_sections()
+    with setting_row(controls):
         num_nodes = int(st.number_input("Nodes", 1, 8, 3, key="orchestration_nodes"))
-        hidden = int(st.number_input("Hidden dim", 2, 128, 8, key="orchestration_hidden"))
+        hidden = int(st.number_input("Hidden dim", 2, 128, 24, key="orchestration_hidden"))
         activation = st.selectbox("Hidden activation", ["tanh", "relu", "sigmoid"], key="orchestration_activation")
-        optimizer = st.selectbox("Optimizer", ["SGD", "Adam"], key="orchestration_optimizer")
-        learning_rate = float(st.number_input("Learning rate", 0.001, 1.0, 0.05, step=0.01, format="%.3f", key="orchestration_lr"))
-        batch_size = int(st.number_input("Rows per node per step", 1, 512, 16, key="orchestration_batch"))
-        rounds = int(st.number_input("Rounds for Run rounds", 1, 500, 20, key="orchestration_rounds"))
+        optimizer = st.selectbox("Optimizer", ["Adam", "SGD"], key="orchestration_optimizer")
+        learning_rate = float(st.number_input("Learning rate", 0.001, 1.0, 0.02, step=0.01, format="%.3f", key="orchestration_lr"))
+        batch_size = int(st.number_input("Rows per node per step", 1, 512, 32, key="orchestration_batch"))
+        rounds = int(st.number_input("Rounds for Run rounds", 1, 1000, 100, key="orchestration_rounds"))
+    with setting_row(controls):
         key = st.text_input("Shared key for the nodes", KEY, key="orchestration_key")
         wrong_key = st.checkbox("Orchestrator uses a different key", key="orchestration_wrong_key")
 
-    with right:
-        st.subheader("Data")
-        data = select_data("orchestration", "regression", samples=600, features=3, settings=left)
-        st.subheader("Orchestrator")
+    data = select_data("orchestration", "regression", samples=1000, features=4, settings=controls, regression_task="additive")
+    with inside:
+        model_sections(
+            "orchestration",
+            {"The network every node holds": ModelView(lambda: build_network(data.x.shape[1], hidden, activation))},
+            {"The network": build_network},
+        )
+    with results:
+        on_clear(stop_cluster)
+        if page_job() is not None:
+            watch_job()
+            return
+        x = standardize_data(data.x)
+        cut = int(0.8 * len(x))
+        held_out = (x[cut:], data.y[cut:])
         cluster = st.session_state.get(CLUSTER)
         stage = cluster.stage if cluster else "idle"
         node_ids = [node.node_id for node in cluster.nodes] if cluster else []
-        chosen = st.multiselect("Nodes to use after discovery", node_ids, default=node_ids, key=f"orchestration_selected_{len(node_ids)}", disabled=cluster is None)
-        skip_busy = st.checkbox("Discovery skips busy nodes", key="orchestration_skip_busy")
-        target = st.selectbox("Node to disturb", node_ids or ["-"], key=f"orchestration_target_{len(node_ids)}", disabled=cluster is None)
-        rows = [st.columns(3) for _ in range(5)]
-        start = rows[0][0].button("Start nodes", key="orchestration_start")
-        discover = rows[0][1].button("Discover nodes", key="orchestration_discover", disabled=stage not in STARTED_STAGES)
-        connect = rows[0][2].button("Connect + authenticate", key="orchestration_connect", disabled=stage not in STARTED_STAGES)
-        initialize = rows[1][0].button("Initialize training", key="orchestration_initialize", disabled=stage not in ("connected", "ready", "stepped", "aggregated"))
-        dispatch = rows[1][1].button("Dispatch step", key="orchestration_dispatch", disabled=stage != "ready")
-        aggregate = rows[1][2].button("Aggregate gradients", key="orchestration_aggregate", disabled=stage != "stepped")
-        apply = rows[2][0].button("Apply gradients", key="orchestration_apply", disabled=stage != "aggregated")
-        one_pass = rows[2][1].button("Run one pass", key="orchestration_pass", disabled=stage != "ready")
-        many = rows[2][2].button("Run rounds", key="orchestration_many", disabled=stage != "ready")
-        drop = rows[3][0].button("Drop its connection", key="orchestration_drop", disabled=stage not in ("ready", "stepped", "aggregated"))
-        restart = rows[3][1].button("Restart it on a new port", key="orchestration_restart", disabled=stage not in ("ready", "stepped", "aggregated"))
-        collect = rows[4][0].button("Collect + save model", key="orchestration_collect", disabled=stage != "ready")
-        shutdown = rows[4][1].button("Shut down", key="orchestration_shutdown", disabled=cluster is None)
+        choices = setting_row(st)
+        chosen = choices.multiselect("Nodes to use after discovery", node_ids, default=node_ids, key=f"orchestration_selected_{len(node_ids)}", disabled=cluster is None)
+        skip_busy = choices.checkbox("Discovery skips busy nodes", key="orchestration_skip_busy")
+        target = choices.selectbox("Node to disturb", node_ids or ["-"], key=f"orchestration_target_{len(node_ids)}", disabled=cluster is None)
+        set_up, training, disturb, finish = st.columns(4)
+        for column, title in ((set_up, "Set up"), (training, "Train"), (disturb, "Disturb the chosen node"), (finish, "Finish")):
+            column.markdown(f"**{title}**")
+        start = set_up.button("Start nodes", width="stretch", key="orchestration_start_button")
+        discover = set_up.button("Discover nodes", width="stretch", key="orchestration_discover_button", disabled=stage not in STARTED_STAGES)
+        connect = set_up.button("Connect + authenticate", width="stretch", key="orchestration_connect_button", disabled=stage not in STARTED_STAGES)
+        initialize = set_up.button("Initialize training", width="stretch", key="orchestration_initialize_button", disabled=stage not in ("connected", "ready", "stepped", "aggregated"))
+        dispatch = training.button("Dispatch step", width="stretch", key="orchestration_dispatch_button", disabled=stage != "ready")
+        aggregate = training.button("Aggregate gradients", width="stretch", key="orchestration_aggregate_button", disabled=stage != "stepped")
+        apply = training.button("Apply gradients", width="stretch", key="orchestration_apply_button", disabled=stage != "aggregated")
+        one_pass = training.button("Run one pass", width="stretch", key="orchestration_pass_button", disabled=stage != "ready")
+        many = training.button("Run rounds", width="stretch", key="orchestration_many_button", disabled=stage != "ready")
+        drop = disturb.button("Drop its connection", width="stretch", key="orchestration_drop_button", disabled=stage not in ("ready", "stepped", "aggregated"))
+        restart = disturb.button("Restart it on a new port", width="stretch", key="orchestration_restart_button", disabled=stage not in ("ready", "stepped", "aggregated"))
+        collect = finish.button("Collect + save model", width="stretch", key="orchestration_collect_button", disabled=stage != "ready")
+        shutdown = finish.button("Shut down", width="stretch", key="orchestration_shutdown_button", disabled=cluster is None)
 
         settings = hyperparameters(optimizer, learning_rate)
         if start:
             stop_cluster()
-            act("Starting nodes", lambda: st.session_state.update({CLUSTER: Cluster(num_nodes, key)}))
+            act("Starting nodes", start_cluster, num_nodes, key)
         elif shutdown:
-            act("Shutting down", stop_cluster)
+            stop_cluster()
+            st.rerun()
         elif cluster is not None:
             if discover:
                 act("Discovering", cluster.discover, 1.0, skip_busy)
             elif connect:
                 act("Connecting", cluster.connect, cluster.key + "-wrong" if wrong_key else None, chosen)
             elif initialize:
-                act("Initializing", cluster.initialize, build_network(data.x.shape[1], hidden, activation), settings, data.x, data.y, batch_size)
+                act("Initializing", cluster.initialize, build_network(data.x.shape[1], hidden, activation), settings, x[:cut], data.y[:cut], batch_size, 42, held_out)
             elif dispatch:
                 act("Dispatching", cluster.dispatch_step, batch_size)
             elif aggregate:
@@ -154,12 +170,14 @@ def render() -> None:
                 latest = cluster.history[-1]
                 columns = st.columns(4)
                 columns[0].metric("Rounds", latest["round"])
-                columns[1].metric("Mean squared error", f"{latest['full_loss']:.4f}")
+                columns[1].metric("Held-out error", f"{latest['held_out_loss']:.4f}")
                 columns[2].metric("Pooled gradient norm", f"{latest['pooled_norm']:.4f}")
                 columns[3].metric("Node weight gap", f"{latest['weight_gap']:.1e}")
-                figure = plot_history(cluster.history)
-                st.pyplot(figure)
-                plt.close(figure)
+                show_figure(plot_history(cluster.history))
+                st.markdown("##### One round, message by message")
+                st.caption("Blue: rows go out, gradients come back. Purple: they are averaged. Green: the average goes to everyone. Red: repairs.")
+                chosen_round = int(st.number_input("Round", 1, latest["round"], latest["round"], key=f"orchestration_round_{latest['round']}"))
+                show_figure(plot_messages(cluster.events, chosen_round, node_ids))
             if cluster.collected is not None:
                 collected = cluster.collected
                 message = (
@@ -176,6 +194,3 @@ def render() -> None:
                 with st.expander("Message log"):
                     st.dataframe(pd.DataFrame(cluster.events).iloc[::-1], height=300)
 
-    with diagram:
-        with st.expander("Model structure", expanded=True):
-            show_diagram(plot_network(build_network(data.x.shape[1], hidden, activation), figsize=(5, 4)).figure)

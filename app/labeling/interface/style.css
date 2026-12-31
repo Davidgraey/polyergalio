@@ -1,0 +1,15 @@
+[data-testid="stMainBlockContainer"] { padding-top: 3rem; padding-bottom: 2.5rem; }
+[data-testid="stVerticalBlock"], [data-testid="stHorizontalBlock"] { gap: 0.5rem; }
+[data-testid="stExpander"] summary { padding: 0.3rem 0.6rem; font-size: 0.82rem; }
+.stButton button, .stDownloadButton button {
+  min-height: 2.2rem; padding: 0.1rem 0.6rem; font-size: 0.8rem; line-height: 1.2;
+}
+.st-key-sample_panel { background: #e6f1ef; border: 1px solid #b7d3cf; border-left: 6px solid #272736; }
+.st-key-sample_text { background: #ffffff; }
+.st-key-sample_text p { font-size: 1rem; line-height: 1.55; }
+.st-key-label_panel { border: 1px solid #ecc3b8; border-left: 6px solid #b83f24; margin-top: 0.5rem; }
+.st-key-header { min-height: 3.4rem; }
+[data-testid="stMain"] [data-testid="stCaptionContainer"] { color: #5d5e6b; opacity: 1; }
+.stButton button:not(:disabled) kbd { color: inherit; opacity: 1; }
+[class*="st-key-version_"] kbd { display: none; }
+.st-key-sample_text img { max-height: 320px; width: auto !important; }

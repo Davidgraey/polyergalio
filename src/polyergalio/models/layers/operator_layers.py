@@ -1,9 +1,10 @@
 """
-Operations -- track the incoming streams and backpropagate appropriately.
-I started calling them latentXYZ because I was using them in latent spaces. No other reason.
-"""
-from __future__ import annotations
+Operations -- track the incoming streams and backpropagate appropriately. These are layer opertations (sum, mult, div),
+slicing ops, (reshape, stack, segment, expand), and Sequence ops (shift, flatten, sequence patch embed)
 
+These are (with exception) Parameterless Layers - no trainable properties.
+I started calling them latentXYZ because I was using them in latent spaces; there's no other rationale for naming.
+"""
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -11,22 +12,19 @@ import numpy as np
 from numpy.typing import NDArray
 
 from polyergalio.models.constants import ANY_SHAPE
-from polyergalio.models.embedding.positional import SinusoidEmbedding
+from polyergalio.models.layers.embedding.positional import SinusoidEmbedding
 from polyergalio.models.layers.basic_layers import Layer
+from polyergalio.models.layers.layer_constants import SplitAxis
+from polyergalio.models.utilities import latent_expansion, reduce_to_shape
+from polyergalio.models.validation import check_divides, check_even, check_mask_shape, check_range, check_shape
 
 
-def reduce_to_shape(grad: NDArray, target_shape: tuple) -> NDArray:
-    """Sum a gradient down to target_shape wherever the forward pass broadcast."""
-    while grad.ndim > len(target_shape):
-        grad = grad.sum(axis=0)
-    for i, dim in enumerate(target_shape):
-        if dim == 1 and grad.shape[i] != 1:
-            grad = grad.sum(axis=i, keepdims=True)
-    return grad
-
-
+# =========== Layer Definitions operations =========
 class LatentStack(Layer):
-    """Stack two arrays along the latent input_dimension (-1)."""
+    """
+    Stack two arrays along the latent dimension (-1).
+    Parameterless Layer
+    """
     cache_names = ("split_dims",)
 
     def __init__(self):
@@ -44,7 +42,7 @@ class LatentStack(Layer):
         """
         Returns
         -------
-        [array_a, array_b] joined along the hidden input_dimension
+        [array_a, array_b] joined along the hidden dimension
         """
         assert array_a.shape[0] == array_b.shape[0]
 
@@ -72,12 +70,18 @@ class BroadcastOperator(Layer, ABC):
     """
     Element-wise operation on two arrays. The lower-rank input is expanded at broadcast_axis (default 1), and
     gradients are summed back down to each input's own shape.
+    Parameterless class of Layers - no learned or adapted properties
 
     A subclass supplies combine(), the operation, and partials(), the gradient with respect to each broadcast input.
     """
     cache_names = ("shape_a", "shape_b", "expanded_dim")
 
     def __init__(self, broadcast_axis: Optional[int] = None):
+        """
+        Parameters
+        ----------
+        broadcast_axis : axis inserted into the lower-rank input so the two line up; 1 if None
+        """
         super().__init__()
         self.broadcast_axis = broadcast_axis
         self.declare_shapes(inputs=(ANY_SHAPE, ANY_SHAPE), outputs=(ANY_SHAPE,))
@@ -94,7 +98,7 @@ class BroadcastOperator(Layer, ABC):
         """
         Parameters
         ----------
-        mask : unused; the operation is per-position, num_kept for pass-through compatibility with the graph
+        mask : unused; the operation is per-position, kept for pass-through compatibility with the graph
         """
         axis = 1 if self.broadcast_axis is None else self.broadcast_axis
         bcast_a, bcast_b, expanded_dim = array_a, array_b, None
@@ -140,8 +144,10 @@ class BroadcastOperator(Layer, ABC):
 
 
 class LatentSum(BroadcastOperator):
-    """array_a + array_b, element-wise"""
-
+    """
+    array_a + array_b, element-wise
+    Parameterless Layer
+    """
     def combine(self, array_a: NDArray, array_b: NDArray) -> NDArray:
         return array_a + array_b
 
@@ -150,7 +156,10 @@ class LatentSum(BroadcastOperator):
 
 
 class LatentProduct(BroadcastOperator):
-    """array_a * array_b, element-wise"""
+    """
+    array_a * array_b, element-wise
+    Parameterless Layer
+    """
     cache_names = BroadcastOperator.cache_names + ("bcast_a", "bcast_b")
 
     def combine(self, array_a: NDArray, array_b: NDArray) -> NDArray:
@@ -161,7 +170,10 @@ class LatentProduct(BroadcastOperator):
 
 
 class LatentDifference(BroadcastOperator):
-    """array_a - array_b, element-wise; array_b's gradient carries the sign flip"""
+    """
+    array_a - array_b, element-wise; array_b's gradient carries the sign flip
+    Parameterless Layer
+    """
 
     def combine(self, array_a: NDArray, array_b: NDArray) -> NDArray:
         return array_a - array_b
@@ -170,22 +182,10 @@ class LatentDifference(BroadcastOperator):
         return incoming_grad, -incoming_grad
 
 
-def latent_expansion(num_latent_projections: int, sequence_length: int) -> NDArray:
-    """
-    Returns
-    -------
-    (sequence_length, num_latent_projections) weights in which position t reads the latent whose block of
-    consecutive positions contains t; one latent is read by every position
-    """
-    expansion = np.zeros((sequence_length, num_latent_projections))
-    for latent, block in enumerate(np.array_split(np.arange(sequence_length), num_latent_projections)):
-        expansion[block, latent] = 1.0
-    return expansion
-
-
 class LatentExpand(Layer):
     """
     Project num_latent_projections latents up to sequence_length positions and add a SinusoidEmbedding.
+    Parameterless Layer
 
     Position t receives sum_k expansion[t, k] * latent[k]. One latent is tiled over every position, with no
     parameters. Several use a learned (sequence_length, num_latent_projections) expansion that starts as
@@ -215,11 +215,8 @@ class LatentExpand(Layer):
         num_latent_projections : latents in the input, between 1 and sequence_length
         """
         super().__init__()
-        assert hidden_dimension % 2 == 0, f"hidden_dimension must be even, got {hidden_dimension}"
-        assert 1 <= num_latent_projections <= sequence_length, (
-            f"num_latent_projections must be between 1 and sequence_length {sequence_length}, "
-            f"got {num_latent_projections}"
-        )
+        check_even("hidden_dimension", hidden_dimension)
+        check_range("num_latent_projections", num_latent_projections, 1, sequence_length)
         self.sequence_length: int = sequence_length
         self.hidden_dimension: int = hidden_dimension
         self.base_freq = base_freq
@@ -241,9 +238,7 @@ class LatentExpand(Layer):
         incoming_x : (batch, num_latent_projections, hidden_dimension)
         mask : (batch, sequence_length), 1 for a real position and 0 for padding
         """
-        assert (incoming_x.ndim == 3
-                and incoming_x.shape[1:] == (self.num_latent_projections, self.hidden_dimension)),\
-            (f"expected (batch, {self.num_latent_projections}, {self.hidden_dimension}), got {incoming_x.shape}")
+        check_shape("incoming_x", incoming_x, (None, self.num_latent_projections, self.hidden_dimension))
 
         if self.num_latent_projections > 1:
             expanded = np.einsum("tk,bkh->bth", self.expansion, incoming_x)
@@ -254,9 +249,7 @@ class LatentExpand(Layer):
         token_mask = None
 
         if mask is not None:
-            assert mask.shape == output.shape[:2], (
-                f"mask shape {mask.shape} must match the output's (batch, sequence) axes {output.shape[:2]}"
-            )
+            check_mask_shape(mask, output.shape[:2])
             token_mask = mask[..., None].astype(output.dtype)
             output = output * token_mask
         if self.training:
@@ -270,7 +263,7 @@ class LatentExpand(Layer):
         position_grad = self.position.backward(incoming_grad)
         if self.num_latent_projections == 1:
             return position_grad.sum(axis=1, keepdims=True)
-        self.gradient_expansion = np.einsum("bth,bkh->tk", position_grad, self.latent)
+        self.accumulate_gradient("expansion", np.einsum("bth,bkh->tk", position_grad, self.latent))
         return np.einsum("tk,bth->bkh", self.expansion, position_grad)
 
     def __str__(self):
@@ -286,11 +279,14 @@ class LatentExpand(Layer):
 class PatchTokenizer(Layer):
     """
     Group patch_size consecutive positions into one token, or split tokens back into positions.
+    Parameterless layer: only groups and upgrounps
 
     (batch, sequence, channels) -> (batch, sequence / patch_size, patch_size * channels), each token holding its
-    patch's positions in order. inverse=True is the opposite reshape. The two directions are each other's backward,
-    and there are no parameters: put a FullyConnectedLayer after the tokenizer to embed the patches, and before the
-    inverse to project back to patch_size * channels.
+    patch's positions in order.
+    Use inverse=True as the opposite reshape.
+
+    Pair a dense layer after the tokenizer to embed the group-of-token patches, and before the inverse to project back
+    to patch_size * channels.
 
     Patchifying consumes the padding mask, since the sequence axis shrinks; the inverse restores it and zeroes
     the padded positions.
@@ -308,11 +304,13 @@ class PatchTokenizer(Layer):
         inverse : split tokens of width patch_size * channels back into patch_size positions each
         """
         super().__init__()
-        assert patch_size >= 1, f"patch_size must be at least 1, got {patch_size}"
+        check_range("patch_size", patch_size, 1)
         self.patch_size = patch_size
         self.inverse = inverse
+
         self.consumes_mask = not inverse
         self.restores_mask = inverse
+
         self.preserves_shape = False
         self.declare_shapes(inputs=(ANY_SHAPE,), outputs=(ANY_SHAPE,))
 
@@ -332,25 +330,23 @@ class PatchTokenizer(Layer):
     def regroup(self, values: NDArray, inverse: bool) -> NDArray:
         batch, length, width = values.shape
         if inverse:
-            assert width % self.patch_size == 0, f"width {width} must be a multiple of patch_size {self.patch_size}"
+            check_divides("patch_size", self.patch_size, "width", width)
             return values.reshape(batch, length * self.patch_size, width // self.patch_size)
-        assert length % self.patch_size == 0, f"sequence {length} must be a multiple of patch_size {self.patch_size}"
+        check_divides("patch_size", self.patch_size, "sequence", length)
         return values.reshape(batch, length // self.patch_size, width * self.patch_size)
 
     def forward(self, incoming_x: NDArray, mask: Optional[NDArray] = None) -> NDArray:
         """
         Parameters
         ----------
-        incoming_x : (batch, sequence, channels); (batch, tokens, patch_size * channels) when inverse
-        mask : (batch, positions), only read when inverse: 1 for a real position and 0 for padding
+        incoming_x: (batch, sequence, hidden); (batch, tokens, patch_size * hidden) when inverse
+        mask: (batch, positions), only read when inverse: 1 for a real position and 0 for padding
         """
-        assert incoming_x.ndim == 3, f"expected (batch, sequence, channels), got {incoming_x.shape}"
+        check_shape("incoming_x", incoming_x, (None, None, None))
         output = self.regroup(incoming_x, self.inverse)
         token_mask = None
         if self.inverse and mask is not None:
-            assert mask.shape == output.shape[:2], (
-                f"mask shape {mask.shape} must match the output's (batch, sequence) axes {output.shape[:2]}"
-            )
+            check_mask_shape(mask, output.shape[:2])
             token_mask = mask[..., None].astype(output.dtype)
             output = output * token_mask
         if self.training:
@@ -372,6 +368,7 @@ class PatchTokenizer(Layer):
 class SplitLayer(Layer):
     """
     Divides one axis into consecutive slices of slice_size indices, zero-padding the end so they are all equal.
+    Parameterless Layer
 
     The slices come back as a tuple, ceil(length / slice_size) -- so indexing matters here!
 
@@ -383,31 +380,29 @@ class SplitLayer(Layer):
     cache_names = ("in_shape",)
     multi_output = True
 
-    def __init__(self, target_axis: str, slice_size: int, hidden_dimension: int):
+    def __init__(self, target_axis: SplitAxis | str, slice_size: int, hidden_dimension: int):
         """
         Parameters
         ----------
         target_axis : "sequence" (axis 1) or "hidden" (last axis)
         slice_size : number of indices along the axis in each slice
+        hidden_dimension : width of the input's hidden axis
         """
         super().__init__()
-        if target_axis not in ("sequence", "hidden"):
-            raise ValueError(f"axis must be 'sequence' or 'hidden', got {target_axis!r}")
-
-        self.target_axis = target_axis
+        self.target_axis = SplitAxis(target_axis)
         self.hidden_dimension = hidden_dimension
         self.slice_size = slice_size
 
-        outputs = ((slice_size,),) if target_axis == "hidden" else (self.hidden_dimension,)
+        outputs = ((slice_size,),) if self.target_axis is SplitAxis.HIDDEN else ((self.hidden_dimension,),)
         self.declare_shapes(inputs=(ANY_SHAPE,), outputs=outputs)
 
     @property
     def split_axis(self) -> int:
         """Index of the axis that is divided."""
-        return 1 if self.target_axis == "sequence" else -1
+        return 1 if self.target_axis is SplitAxis.SEQUENCE else -1
 
     def infer_output_shapes(self, input_shapes: tuple[tuple, ...]) -> tuple[tuple, ...]:
-        if self.target_axis == "hidden":
+        if self.target_axis is SplitAxis.HIDDEN:
             return ((self.slice_size,),)
         return (input_shapes[0],)
 
@@ -415,13 +410,13 @@ class SplitLayer(Layer):
         """
         Parameters
         ----------
-        input_data : (batch, sequence, hidden); (batch, hidden) when axis is "hidden"
+        input_data: (batch, sequence, hidden); (batch, hidden) when axis is "hidden"
 
         Returns
         -------
         tuple of equal slices along the axis, the last padded with zeros
         """
-        if self.target_axis == "sequence" and input_data.ndim < 2:
+        if self.target_axis is SplitAxis.SEQUENCE and input_data.ndim < 2:
             raise ValueError(f"axis 'sequence' needs (batch, sequence, ...), got shape {input_data.shape}")
         if self.training:
             self.in_shape = input_data.shape
@@ -461,7 +456,7 @@ class SplitLayer(Layer):
         return joined[tuple(keep)]
 
     def __str__(self):
-        return f"Split of the {self.target_axis} axis into slices of {self.slice_size}"
+        return f"Split of the {self.target_axis.value} axis into slices of {self.slice_size}"
 
     def __repr__(self):
         return self.__str__()
@@ -476,6 +471,11 @@ class ShiftRight(Layer):
     parameter_names = ("start_token",)
 
     def __init__(self, hidden_dim: int):
+        """
+        Parameters
+        ----------
+        hidden_dim : width of the input and of the learned start_token
+        """
         super().__init__()
         self.hidden_dim = hidden_dim
         self.start_token: NDArray = np.zeros((1, 1, hidden_dim))
@@ -489,18 +489,13 @@ class ShiftRight(Layer):
         ----------
         input_data : (batch, sequence, hidden)
         """
-        assert input_data.ndim == 3, (
-            f"expected (batch, sequence, hidden), got shape {input_data.shape}"
-        )
-        assert input_data.shape[-1] == self.hidden_dim, (
-            f"built for hidden_dim {self.hidden_dim}, got {input_data.shape[-1]}"
-        )
+        check_shape("input_data", input_data, (None, None, self.hidden_dim))
         batch = input_data.shape[0]
         start = np.broadcast_to(self.start_token, (batch, 1, self.hidden_dim))
         return np.concatenate([start, input_data[:, :-1, :]], axis=1)
 
     def backward(self, incoming_gradient: NDArray) -> NDArray:
-        self.gradient_start_token = incoming_gradient[:, :1, :].sum(axis=0, keepdims=True)
+        self.accumulate_gradient("start_token", incoming_gradient[:, :1, :].sum(axis=0, keepdims=True))
         grad_input = np.zeros_like(incoming_gradient)
         grad_input[:, :-1, :] = incoming_gradient[:, 1:, :]
         return grad_input

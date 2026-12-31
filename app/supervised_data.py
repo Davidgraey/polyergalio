@@ -1,4 +1,4 @@
-"""Dataset selection and editing shared by the supervised tabs."""
+"""Dataset selection and editing shared by the supervised pages."""
 
 from dataclasses import dataclass
 from typing import Optional
@@ -6,14 +6,16 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 import streamlit as st
-from common import edit_table
-from polyergalio.generators.data_generators import RandomDatasetGenerator
+from common import edit_table, setting_row
+from polyergalio.generators import RandomDatasetGenerator
 
 TASKS = ("regression", "binary", "multiclass", "multilabel")
 
 
 @dataclass
 class SupervisedData:
+    """x, y and, while the table still is what the generator made, the generator's meta."""
+
     task: str
     x: np.ndarray
     y: np.ndarray
@@ -45,16 +47,9 @@ def from_frame(frame: pd.DataFrame, task: str) -> tuple[np.ndarray, np.ndarray]:
     return x, y[:, 0].astype(int)
 
 
-def generate_frame(task, num_samples, num_features, noise, num_classes, seed):
-    """Generator output as (table, meta)."""
-    options = dict(task=task, num_samples=num_samples, num_features=num_features, noise_scale=noise, verbose=False)
-    if task != "regression":
-        options["num_classes"] = num_classes
-    x, y, meta = RandomDatasetGenerator(random_seed=seed).generate(**options)
-    return to_frame(x, y), meta
-
-
-def select_data(key: str, task: str, samples: int = 300, features: int = 8, classes: int = 4, settings=st) -> SupervisedData:
+def select_data(key: str, task: str, samples: int = 300, features: int = 8, classes: int = 4, settings=st,
+                informative: Optional[int] = None, correlation: Optional[float] = None, seed: int = 42,
+                **options) -> SupervisedData:
     """
     Generator controls and an editable table for one task.
 
@@ -62,33 +57,41 @@ def select_data(key: str, task: str, samples: int = 300, features: int = 8, clas
     ----------
     key : unique widget and state prefix
     task : one of TASKS
-    samples, features, classes : starting generator settings
-    settings : container that receives the generator controls
+    samples, features, classes, seed : starting generator settings
+    settings : container that receives the generator controls and the table
+    informative : starting count of features that carry weight; no control when None
+    correlation : starting correlation between neighbouring features; no control when None
+    options : other generator arguments, fixed
 
     Returns
     -------
     SupervisedData; meta is None once the table differs from what was generated
     """
-    num_samples = int(settings.number_input("Samples", 20, 5000, samples, step=20, key=f"{key}_samples"))
-    num_features = int(settings.number_input("Features", 2, 30, features, key=f"{key}_features"))
-    noise = float(settings.number_input("Noise", 0.0, 5.0, 0.33, step=0.05, key=f"{key}_noise"))
+    row = setting_row(settings, "Data")
+    options["num_samples"] = int(row.number_input("Rows", 20, 5000, samples, step=20, key=f"{key}_samples"))
+    count = options["num_features"] = int(row.number_input("Features", 2, 30, features, key=f"{key}_features"))
+    if informative is not None:
+        chosen = int(row.number_input("Features that matter", 1, 30, informative, key=f"{key}_informative"))
+        options["num_informative"] = min(chosen, count)
+    if correlation is not None:
+        options["correlation"] = float(row.slider("Correlation between neighbours", 0.0, 0.95, correlation, 0.05, key=f"{key}_correlation"))
+    options["noise_scale"] = float(row.number_input("Noise", 0.0, 5.0, 0.33, step=0.05, key=f"{key}_noise"))
+    num_classes = 2
     if task in ("multiclass", "multilabel"):
-        num_classes = int(settings.number_input("Classes", 3, 12, classes, key=f"{key}_classes"))
-    else:
-        num_classes = 2
-    seed = int(settings.number_input("Seed", 0, 9999, 42, key=f"{key}_seed"))
+        num_classes = int(row.number_input("Classes", 3, 12, classes, key=f"{key}_classes"))
+    if task != "regression":
+        options["num_classes"] = num_classes
+    seed = int(row.number_input("Seed", 0, 9999, seed, key=f"{key}_seed"))
 
-    signature = (task, num_samples, num_features, noise, num_classes, seed)
-    frame, meta, unchanged = edit_table(
-        f"{key}_{task}",
-        signature,
-        lambda: generate_frame(task, num_samples, num_features, noise, num_classes, seed),
-    )
+    def generate():
+        x, y, meta = RandomDatasetGenerator(random_seed=seed).generate(task, verbose=False, **options)
+        return to_frame(x, y), meta
+
+    with settings:
+        frame, meta, unchanged = edit_table(f"{key}_{task}", (task, seed, *sorted(options.items())), generate)
     meta = meta if unchanged else None
-    st.caption(
-        "Feature columns first, then target columns named y (or y0, y1, ... for several targets). "
-        + ("True weights are available for comparison." if meta is not None else "The table was modified, so true-weight comparisons are hidden.")
-    )
+    if meta is None:
+        settings.caption("The table is no longer what the generator made, so comparisons with the true effects are hidden.")
     x, y = from_frame(frame, task)
     if task == "multiclass":
         num_classes = int(y.max()) + 1

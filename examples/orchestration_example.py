@@ -6,6 +6,15 @@ two-layer regression network: each round dispatches a data shard to every node, 
 and broadcasts the pooled gradients back. Cluster exposes each orchestrator process as one method, so a script or
 the Streamlit tab can run them one at a time.
 
+The data are the generators' "additive" regression task, a sum of curves, so the network has something to bend for.
+Midway one node's connection is cut and another node is restarted empty on a new port. Both are brought back at the
+start of the next round with a healthy node's weights, so every node still holds the same model.
+
+Figures
+    training : error on all rows and on held-out ones, gradient size per node and pooled, how far each node's gradient
+        points away from the pool, and the largest weight difference between nodes. Dotted lines mark the faults
+    messages : who sends what to whom during one round, with its size
+
 Run: python orchestration_example.py
 """
 
@@ -17,23 +26,34 @@ import time
 from pathlib import Path
 from typing import Optional
 
+import matplotlib.pyplot as plt
 import numpy as np
-from polyergalio.generators.data_generators import RandomDatasetGenerator
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+
+from example_utilities import seed_layers, show_figures, smooth
+from polyergalio.generators import RandomDatasetGenerator
 from polyergalio.models.layers.basic_layers import FullyConnectedLayer
 from polyergalio.models.network import Network
 from polyergalio.models.training.checkpoint import CollectedModel
 from polyergalio.models.training.discovery import NodeRecord, Roster
 from polyergalio.models.training.node_launcher import NodeLauncher
 from polyergalio.models.training.orchestration import ConnectionHandler, Orchestrator, Task, TrainingData
+from polyergalio.utilities import standardize_data
+from polyergalio.visuals.figure_utils import shared_legend
 
-NUM_SAMPLES = 600
-NUM_FEATURES = 3
+NUM_SAMPLES = 1000
+NUM_HELD_OUT = 200
+NUM_FEATURES = 4
 NUM_NODES = 3
-HIDDEN_DIM = 8
+HIDDEN_DIM = 24
 ACTIVATION = "tanh"
-BATCH_SIZE = 16
-LEARNING_RATE = 0.05
-NUM_ROUNDS = 40
+BATCH_SIZE = 32
+OPTIMIZER = "Adam"
+LEARNING_RATE = 0.02
+NUM_ROUNDS = 800
+DROP_ROUND = 200
+RESTART_ROUND = 400
 KEY = "112233"
 PHASES = ("discover", "connect", "initialize", "step", "aggregate", "apply", "collect")
 STARTED_STAGES = ("listening", "connected", "ready", "stepped", "aggregated")
@@ -63,7 +83,7 @@ def build_network(num_features: int, hidden: int, activation: str) -> Network:
     )
 
 
-def hyperparameters(optimizer: str = "SGD", learning_rate: float = LEARNING_RATE) -> dict:
+def hyperparameters(optimizer: str = OPTIMIZER, learning_rate: float = LEARNING_RATE) -> dict:
     """Optimizer and loss settings in the form Orchestrator sends to each node."""
     return {
         "optimizer": {"name": optimizer, "params": {"learning_rate": learning_rate}},
@@ -90,6 +110,16 @@ def payload_kilobytes(value) -> float:
 def gradient_norm(gradients: dict) -> float:
     """Euclidean norm over every gradient array."""
     return float(np.sqrt(sum(float(np.sum(np.square(array, dtype=np.float64))) for array in nested_arrays(gradients))))
+
+
+def gradient_vector(gradients: dict) -> np.ndarray:
+    return np.concatenate([array.ravel().astype(np.float64) for array in nested_arrays(gradients)])
+
+
+def agreement(gradients: dict, pooled: dict) -> float:
+    """Cosine between one node's gradient and the pooled one."""
+    first, second = gradient_vector(gradients), gradient_vector(pooled)
+    return float(first @ second / max(np.linalg.norm(first) * np.linalg.norm(second), 1e-12))
 
 
 def weight_vector(network: Network) -> np.ndarray:
@@ -150,6 +180,7 @@ class Cluster:
         self.pooled_norm: Optional[float] = None
         self.x_data: Optional[np.ndarray] = None
         self.targets: Optional[np.ndarray] = None
+        self.held_out: Optional[tuple[np.ndarray, np.ndarray]] = None
         self.execute(asyncio.sleep(0.2))
 
     @property
@@ -254,13 +285,20 @@ class Cluster:
         return connected
 
     def initialize(self, network: Network, settings: dict, x_data: np.ndarray, y_data: np.ndarray,
-                   batch_size: int, seed: int = 42) -> None:
-        """Send every node the serialized model and hyperparameters, and wait for all to report completed."""
+                   batch_size: int, seed: int = 42, held_out: Optional[tuple] = None) -> None:
+        """
+        Send every node the serialized model and hyperparameters, and wait for all to report completed.
+
+        Parameters
+        ----------
+        held_out : (x, y) rows no node sees, scored after every round
+        """
         self.require("connected", "ready", "stepped", "aggregated")
         started = time.perf_counter()
         self.phase = "initialize"
         np.random.seed(seed)
         self.x_data, self.targets = x_data, y_data.reshape(-1, 1)
+        self.held_out = None if held_out is None else (held_out[0], held_out[1].reshape(-1, 1))
         self.orchestrator.model, self.orchestrator.hyperparameters = network, settings
         self.orchestrator.training_data = TrainingData(x_data, None, self.targets)
         self.orchestrator.batch_size = batch_size
@@ -384,13 +422,15 @@ class Cluster:
             raise RuntimeError("every node dropped during apply")
         nodes = [node for node in self.connected_nodes() if node.node_id in applied]
         vectors = [weight_vector(node.model) for node in nodes]
-        predictions = nodes[0].model.forward(self.x_data)
+        error = lambda x, y: float(np.mean((nodes[0].model.forward(x) - y) ** 2))
         self.history.append(
             {
                 "round": len(self.history) + 1,
-                "full_loss": float(np.mean((predictions - self.targets) ** 2)),
+                "full_loss": error(self.x_data, self.targets),
+                "held_out_loss": None if self.held_out is None else error(*self.held_out),
                 "node_loss": {node_id: self.node_info[node_id]["loss"] for node_id in applied},
                 "gradient_norm": {node_id: self.node_info[node_id]["gradient_norm"] for node_id in applied},
+                "agreement": {node_id: agreement(self.results[node_id]["gradients"], self.pooled) for node_id in applied},
                 "pooled_norm": self.pooled_norm,
                 "weight_gap": max(float(np.max(np.abs(vector - vectors[0]))) for vector in vectors),
             }
@@ -442,28 +482,110 @@ class Cluster:
         self.stage = "stopped"
 
 
+def plot_history(history: list[dict], faults: Optional[dict[int, str]] = None) -> Figure:
+    """
+    Error, gradient size, gradient agreement and weight differences by round.
+
+    Parameters
+    ----------
+    faults : round -> what went wrong before it, drawn as dotted lines
+    """
+    rounds = [entry["round"] for entry in history]
+    node_ids = list(dict.fromkeys(node_id for entry in history for node_id in entry["node_loss"]))
+    window = max(1, len(rounds) // 40)
+    largest_gap = max(entry["weight_gap"] for entry in history)
+    figure, axes = plt.subplots(2, 2, figsize=(12, 9.5))
+    loss_axis, norm_axis, agreement_axis, gap_axis = axes.ravel()
+    loss_axis.semilogy(rounds, [entry["full_loss"] for entry in history], color="black", label="all training rows")
+    if history[-1]["held_out_loss"] is not None:
+        loss_axis.semilogy(rounds, [entry["held_out_loss"] for entry in history], color="#f4a261", label="held-out rows")
+    for axis, key in ((norm_axis, "gradient_norm"), (agreement_axis, "agreement")):
+        for node_id in node_ids:
+            values = smooth([entry[key].get(node_id, np.nan) for entry in history], window)
+            axis.plot(rounds[window - 1:], values, alpha=0.6, label=node_id)
+    norm_axis.plot(rounds[window - 1:], smooth([entry["pooled_norm"] for entry in history], window), color="black", label="pooled")
+    gap_axis.plot(rounds, [entry["weight_gap"] for entry in history], color="#8338ec", label="largest difference")
+    loss_axis.set_title("Mean squared error")
+    norm_axis.set_title("Gradient norm; pooling averages the shards' noise away")
+    agreement_axis.set(title="Cosine between each node's gradient and the pool", ylim=(-1.05, 1.05))
+    gap_axis.set(title=f"Largest weight difference between nodes, at most {largest_gap:.1e}", ylim=(0, 1.1 * largest_gap or 1))
+    for axis in axes.ravel():
+        for fault_round, label in (faults or {}).items():
+            axis.axvline(fault_round, color="gray", linestyle=":")
+            if axis is loss_axis:
+                axis.annotate(label, (fault_round, 1), xycoords=("data", "axes fraction"), rotation=90, va="top", ha="right")
+        axis.set_xlabel("round")
+    for axis in axes.ravel():
+        axis.legend()
+    figure.tight_layout()
+    return figure
+
+
+def plot_messages(events: list[dict], round_number: int, node_ids: list[str]) -> Figure:
+    """One round's messages as arrows between the orchestrator and the nodes, top to bottom in order."""
+    chosen = [event for event in events if event["round"] == round_number]
+    lanes = {name: column for column, name in enumerate(["orchestrator", *node_ids])}
+    figure, axis = plt.subplots(figsize=(12, 0.5 * len(chosen) + 1.8))
+    colors = {"restore": "#ef476f", "step": "#118ab2", "aggregate": "#8338ec", "apply": "#06a77d"}
+    for name, column in lanes.items():
+        axis.axvline(column, color="lightgray", zorder=0)
+        axis.text(column, -1.1, name, ha="center", fontweight="bold")
+    for row, event in enumerate(chosen):
+        start, end = lanes[event["from"]], lanes[event["to"]]
+        color = colors.get(event["phase"], "gray")
+        size = f", {event['KB']:.1f} KB" if event["KB"] else ""
+        if start == end:
+            axis.scatter(start, row, color=color, s=30)
+            axis.text(start + 0.06, row, event["message"], va="center", color=color)
+            continue
+        axis.annotate("", (end, row), (start, row), arrowprops=dict(arrowstyle="->", color=color, linewidth=1.4))
+        axis.text((start + end) / 2, row - 0.12, event["message"] + size, ha="center", va="bottom", color=color)
+    axis.set(xlim=(-0.6, len(lanes) - 0.4), ylim=(len(chosen), -1.6), title=f"Messages of round {round_number}")
+    axis.axis("off")
+    phases = [phase for phase in colors if any(event["phase"] == phase for event in chosen)]
+    shared_legend(figure, [Line2D([], [], color=colors[phase], linewidth=3, label=phase) for phase in phases])
+    return figure
+
+
 def main() -> None:
+    seed_layers(42)
     x_data, y_data, _ = RandomDatasetGenerator(random_seed=42).generate(
-        "regression", num_samples=NUM_SAMPLES, num_features=NUM_FEATURES, noise_scale=0.33, verbose=False
+        "regression", regression_task="additive", num_samples=NUM_SAMPLES + NUM_HELD_OUT, num_features=NUM_FEATURES,
+        noise_scale=0.1, verbose=False,
     )
+    x_data = standardize_data(x_data)
+    training, held_out = slice(NUM_HELD_OUT, None), slice(NUM_HELD_OUT)
     cluster = Cluster(NUM_NODES)
     try:
         print(f"connected: {cluster.connect()}")
         network = build_network(NUM_FEATURES, HIDDEN_DIM, ACTIVATION)
         print(network.summary())
-        cluster.initialize(network, hyperparameters(), x_data, y_data, BATCH_SIZE)
-        for _ in range(NUM_ROUNDS):
+        cluster.initialize(network, hyperparameters(), x_data[training], y_data[training], BATCH_SIZE,
+                           held_out=(x_data[held_out], y_data[held_out]))
+        for round_number in range(1, NUM_ROUNDS + 1):
+            if round_number == DROP_ROUND:
+                cluster.drop_connection("node-2")
+            if round_number == RESTART_ROUND:
+                cluster.restart_node("node-3")
             cluster.run_pass(BATCH_SIZE)
             entry = cluster.history[-1]
-            if entry["round"] % 5 == 0 or entry["round"] == 1:
-                print(f"round {entry['round']:3d}  mse {entry['full_loss']:.4f}  weight gap {entry['weight_gap']:.1e}")
+            if round_number % 100 == 0 or round_number in (1, DROP_ROUND, RESTART_ROUND):
+                print(f"round {round_number:3d}  error {entry['full_loss']:.4f}, held out {entry['held_out_loss']:.4f}  "
+                      f"weight gap {entry['weight_gap']:.1e}  nodes {len(entry['node_loss'])}")
+        print(f"variance of the held-out targets {np.var(y_data[held_out]):.4f}")
         collected = cluster.collect_model()
         print(f"collected from {len(collected.deviations)} nodes, max deviation {collected.max_deviation:.1e}, "
               f"diverged: {collected.diverged}")
         print(f"saved {cluster.checkpoint}")
         print((cluster.checkpoint.parent / "collect.log").read_text())
+        faults = {DROP_ROUND: "node-2 disconnected", RESTART_ROUND: "node-3 restarted"}
+        figures = {
+            "training": plot_history(cluster.history, faults),
+            "messages": plot_messages(cluster.events, DROP_ROUND, [node.node_id for node in cluster.nodes]),
+        }
     finally:
         cluster.shutdown()
+    show_figures("orchestration", figures)
 
 
 if __name__ == "__main__":

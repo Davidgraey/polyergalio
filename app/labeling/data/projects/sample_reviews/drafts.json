@@ -1,10 +1,167 @@
 {
-  "sentiment::r01": {
-    "ts": "2026-10-30T18:21:54.013+00:00",
+  "ner::r01": {
+    "ts": "2026-12-29T01:31:13.534+00:00",
     "value": {
       "confidence": 1.0,
       "value": {
-        "label": "neutral"
+        "tokens": [
+          {
+            "confidence": 1.0,
+            "end": 7,
+            "start": 0,
+            "tag": "ORG",
+            "text": "Ordered"
+          },
+          {
+            "confidence": 1.0,
+            "end": 11,
+            "start": 8,
+            "tag": "O",
+            "text": "the"
+          },
+          {
+            "confidence": 1.0,
+            "end": 16,
+            "start": 12,
+            "tag": "PER",
+            "text": "Acme"
+          },
+          {
+            "confidence": 1.0,
+            "end": 22,
+            "start": 17,
+            "tag": "PER",
+            "text": "Trail"
+          },
+          {
+            "confidence": 1.0,
+            "end": 25,
+            "start": 23,
+            "tag": "O",
+            "text": "40"
+          },
+          {
+            "confidence": 1.0,
+            "end": 34,
+            "start": 26,
+            "tag": "O",
+            "text": "backpack"
+          },
+          {
+            "confidence": 1.0,
+            "end": 37,
+            "start": 35,
+            "tag": "O",
+            "text": "in"
+          },
+          {
+            "confidence": 1.0,
+            "end": 44,
+            "start": 38,
+            "tag": "LOC",
+            "text": "London"
+          },
+          {
+            "confidence": 1.0,
+            "end": 48,
+            "start": 45,
+            "tag": "O",
+            "text": "and"
+          },
+          {
+            "confidence": 1.0,
+            "end": 51,
+            "start": 49,
+            "tag": "O",
+            "text": "it"
+          },
+          {
+            "confidence": 1.0,
+            "end": 59,
+            "start": 52,
+            "tag": "O",
+            "text": "arrived"
+          },
+          {
+            "confidence": 1.0,
+            "end": 63,
+            "start": 60,
+            "tag": "O",
+            "text": "two"
+          },
+          {
+            "confidence": 1.0,
+            "end": 68,
+            "start": 64,
+            "tag": "O",
+            "text": "days"
+          },
+          {
+            "confidence": 1.0,
+            "end": 74,
+            "start": 69,
+            "tag": "O",
+            "text": "early"
+          },
+          {
+            "confidence": 1.0,
+            "end": 75,
+            "start": 74,
+            "tag": "O",
+            "text": "."
+          },
+          {
+            "confidence": 1.0,
+            "end": 81,
+            "start": 76,
+            "tag": "ORG",
+            "text": "Great"
+          },
+          {
+            "confidence": 1.0,
+            "end": 89,
+            "start": 82,
+            "tag": "ORG",
+            "text": "quality"
+          },
+          {
+            "confidence": 1.0,
+            "end": 93,
+            "start": 90,
+            "tag": "O",
+            "text": "for"
+          },
+          {
+            "confidence": 1.0,
+            "end": 97,
+            "start": 94,
+            "tag": "ORG",
+            "text": "the"
+          },
+          {
+            "confidence": 1.0,
+            "end": 103,
+            "start": 98,
+            "tag": "ORG",
+            "text": "price"
+          },
+          {
+            "confidence": 1.0,
+            "end": 104,
+            "start": 103,
+            "tag": "O",
+            "text": "."
+          }
+        ]
+      }
+    }
+  },
+  "sentiment::r01": {
+    "ts": "2026-12-29T01:30:29.788+00:00",
+    "value": {
+      "confidence": 0.5,
+      "value": {
+        "label": "negative"
       }
     }
   }

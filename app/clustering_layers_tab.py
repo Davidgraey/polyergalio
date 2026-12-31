@@ -1,11 +1,11 @@
-"""Clustering layers tab: prototype layers trained alone and inside an encoder -> layer -> classifier network."""
+"""Clustering layers page: prototype layers trained alone and inside an encoder -> layer -> classifier network."""
 
-import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import streamlit as st
-from clustering_example import SCENARIOS
-from clustering_tab import generate_frame
-from common import edit_table, flush_figures, run_panel, show_diagram
+from clustering_tab import scenario_controls, select_clusters
+from common import emit_figure, emit_metrics, emit_table, intro, page_sections, run_panel, setting_row
+from model_view import ModelView, model_sections
 from NNet_clustering_layers_example import (
     ANNEAL,
     ENERGY_WEIGHT,
@@ -19,11 +19,14 @@ from NNet_clustering_layers_example import (
     UNSUPERVISED_BATCH,
     UNSUPERVISED_EPOCHS,
     build_classifier,
+    build_layer,
     classify_supervised,
     cluster_unsupervised,
+    draw_layouts,
+    plot_classifier_training,
+    plot_prototype_classes,
+    plot_training,
 )
-from polyergalio.visuals.cluster_visuals import plot_prototype_layouts
-from polyergalio.visuals.nnet_visuals import plot_network
 
 
 def standardize(x: np.ndarray) -> np.ndarray:
@@ -32,142 +35,96 @@ def standardize(x: np.ndarray) -> np.ndarray:
     return (x - x.mean(axis=0)) / np.where(spread > 0, spread, 1.0)
 
 
-def plot_training_curves(results: dict) -> None:
-    """Quantization error and prototype count per epoch, one line per layer."""
-    fig, (errors, counts) = plt.subplots(1, 2, figsize=(10, 3.5))
-    for name, result in results.items():
-        history = result["history"]
-        errors.plot([snapshot["error"] for snapshot in history], label=name)
-        counts.plot([snapshot["num_prototypes"] for snapshot in history], label=name)
-    errors.set_title("Quantization error")
-    counts.set_title("Prototypes")
-    for ax in (errors, counts):
-        ax.set_xlabel("Epoch")
-        ax.legend()
-    fig.tight_layout()
-
-
-def plot_classifier_curves(results: dict) -> None:
-    """Training loss and prototype count per epoch, one line per layer."""
-    fig, (losses, counts) = plt.subplots(1, 2, figsize=(10, 3.5))
-    for name, result in results.items():
-        losses.plot(result["losses"], label=name)
-        counts.plot(result["counts"], label=name)
-    losses.set_title("Training loss")
-    counts.set_title("Prototypes")
-    for ax in (losses, counts):
-        ax.set_xlabel("Epoch")
-        ax.legend()
-    fig.tight_layout()
-
-
 def train(x, truth, scenario, layers, num_clusters, unsupervised, supervised) -> None:
-    """Train each chosen layer alone, then optionally inside a classifier, printing metrics and plotting results."""
+    """Train each chosen layer alone, then optionally inside a classifier."""
     x = standardize(x)
-    if x.shape[1] > 2:
-        print(f"{x.shape[1]} features: layout plots show the first two dimensions only")
-
-    print("unsupervised (clustering energy only):")
-    results = {
+    alone = {
         name: cluster_unsupervised(
             name, x, truth, num_clusters, unsupervised["epochs"], unsupervised["batch"], unsupervised["anneal"],
             temperature=unsupervised["temperature"],
         )
         for name in layers
     }
-    plot_prototype_layouts(
-        scenario,
-        x,
-        truth,
-        {
-            name: (result["layer"].weights, (result["layer"].height, result["layer"].width) if hasattr(result["layer"], "height") else None)
-            for name, result in results.items()
-        },
-    )
-    plot_training_curves(results)
-    flush_figures()
-
-    if supervised is None:
-        return
-    keep = truth >= 0
-    _, classes = np.unique(truth[keep], return_inverse=True)
-    print(f"\nsupervised (cross entropy through the layer; {int(np.sum(~keep))} outlier rows left out):")
-    trained = {
-        name: classify_supervised(
-            name, x[keep], classes, supervised["epochs"], supervised["batch"], supervised["learning_rate"],
-            supervised["hidden"], supervised["energy_weight"], supervised["prototype_rate"],
-            anneal=unsupervised["anneal"], temperature=unsupervised["temperature"],
-        )
-        for name in layers
-    }
-    plot_classifier_curves(trained)
-    flush_figures()
+    table = {name: {"homogeneity alone": result["homogeneity"], "prototypes alone": result["layer"].num_prototypes,
+                    "quantization error": result["history"][-1]["error"]} for name, result in alone.items()}
+    note = "" if x.shape[1] == 2 else " Only the first two features are drawn."
+    emit_figure("Trained alone: where the prototypes settle", draw_layouts(scenario, x, truth, alone),
+                "Red marks are prototypes, joined where the layer has a lattice. A line stretched across empty space ties "
+                "together prototypes that serve different clusters." + note)
+    emit_figure("Trained alone: over the epochs", plot_training(alone),
+                "Error falls as prototypes move in and as growing layers add more. The right panel is how decided the soft "
+                "assignments are: annealing the temperature turns a blend of prototypes into a choice.")
+    if supervised is not None:
+        keep = truth >= 0
+        _, classes = np.unique(truth[keep], return_inverse=True)
+        trained = {
+            name: classify_supervised(
+                name, x[keep], classes, supervised["epochs"], supervised["batch"], supervised["learning_rate"],
+                supervised["hidden"], supervised["energy_weight"], supervised["prototype_rate"],
+                anneal=unsupervised["anneal"], temperature=unsupervised["temperature"],
+            )
+            for name in layers
+        }
+        for name, result in trained.items():
+            table[name]["accuracy in a classifier"] = result["after"]
+        best = max(trained, key=lambda name: trained[name]["after"])
+        emit_metrics(best_classifier=best, its_accuracy=trained[best]["after"], rows_left_out=int(np.sum(~keep)))
+        emit_figure("Inside a classifier: what each prototype stands for", plot_prototype_classes(trained, x[keep], classes),
+                    "Everything the classifier sees passes through the layer, so this table is the network's reasoning: a "
+                    "row that is dark in one column is a prototype that means one class. A class spread over rows has "
+                    "several typical forms.")
+        emit_figure("Inside a classifier: training", plot_classifier_training(trained))
+    emit_table("Every layer", pd.DataFrame(table).T.rename_axis("layer").round(3))
 
 
 def render() -> None:
-    left, right = st.columns([1, 2])
-    with left:
-        st.write(
-            "Differentiable prototype layers (soft k-means, PLSOM, growing PLSOM and neural-gas PLSOM). "
-            "Each layer is first trained alone on its own clustering energy, then placed between an encoder "
-            "and a classifier, where the cross-entropy loss trains the encoder and the prototypes together."
+    intro(
+        "Can a cluster be a layer?",
+        "These layers hold prototypes and pass on how close each input is to them, softly enough for gradients to flow. "
+        "Alone, they cluster by their own energy. Between an encoder and a classifier, the classification loss moves the "
+        "prototypes too, and the network has to route its decision through a few readable points.",
+        ["In the prototype table, does each prototype stand for one class?",
+         "How many prototypes the growing layers ask for, and how many they end up using.",
+         "Whether assignments become decided as the temperature is annealed."],
+    )
+    settings, inside, results = page_sections()
+    layers = settings.multiselect("Layers", LAYER_NAMES, default=list(LAYER_NAMES), key="layers_layers")
+    row = setting_row(settings)
+    epochs = int(row.number_input("Epochs", 1, 500, UNSUPERVISED_EPOCHS, step=10, key="layers_epochs"))
+    temperature = float(row.number_input("Assignment temperature", 0.01, 5.0, TEMPERATURE, step=0.05, key="layers_temperature"))
+    anneal = float(row.number_input("Anneal per epoch", 0.5, 1.0, ANNEAL, step=0.01, key="layers_anneal"))
+    batch = int(row.number_input("Batch size", 10, 2000, UNSUPERVISED_BATCH, step=10, key="layers_batch"))
+    supervised_on = row.checkbox("Also train inside a classifier", value=True, key="layers_supervised")
+    scenario, config, seed = scenario_controls("layers", settings, 900)
+    with settings:
+        x, truth = select_clusters("layers", scenario, config, seed)
+    with setting_row(settings.expander("Classifier")):
+        supervised = dict(
+            hidden=int(st.number_input("Hidden dim", 2, 64, HIDDEN_DIM, key="layers_hidden")),
+            epochs=int(st.number_input("Classifier epochs", 1, 300, SUPERVISED_EPOCHS, step=10, key="layers_sup_epochs")),
+            batch=int(st.number_input("Classifier batch size", 10, 2000, SUPERVISED_BATCH, step=10, key="layers_sup_batch")),
+            learning_rate=float(st.number_input("Adam learning rate", 0.0005, 0.5, LEARNING_RATE, step=0.005, format="%.4f", key="layers_lr")),
+            energy_weight=float(st.number_input("Weight of the clustering energy", 0.0, 2.0, ENERGY_WEIGHT, step=0.05, key="layers_energy")),
+            prototype_rate=float(st.number_input("Prototype learning rate", 0.001, 1.0, PROTOTYPE_RATE, step=0.01, format="%.3f", key="layers_prototype_rate")),
         )
-        diagram = st.container()
-        st.subheader("Settings")
-        layers = st.multiselect("Layers", LAYER_NAMES, default=list(LAYER_NAMES), key="layers_layers")
-        st.caption("Unsupervised")
-        epochs = int(st.number_input("Epochs", 1, 500, UNSUPERVISED_EPOCHS, step=10, key="layers_epochs"))
-        batch = int(st.number_input("Batch size", 10, 2000, UNSUPERVISED_BATCH, step=10, key="layers_batch"))
-        temperature = float(st.number_input("Assignment temperature", 0.01, 5.0, TEMPERATURE, step=0.05, key="layers_temperature"))
-        anneal = float(st.number_input("Anneal per epoch", 0.5, 1.0, ANNEAL, step=0.01, key="layers_anneal"))
-        supervised_on = st.checkbox("Also train inside a classifier", value=True, key="layers_supervised")
-        hidden = int(st.number_input("Hidden dim", 2, 64, HIDDEN_DIM, key="layers_hidden"))
-        supervised_epochs = int(st.number_input("Classifier epochs", 1, 300, SUPERVISED_EPOCHS, step=10, key="layers_sup_epochs"))
-        supervised_batch = int(st.number_input("Classifier batch size", 10, 2000, SUPERVISED_BATCH, step=10, key="layers_sup_batch"))
-        learning_rate = float(st.number_input("Adam learning rate", 0.0005, 0.5, LEARNING_RATE, step=0.005, format="%.4f", key="layers_lr"))
-        energy_weight = float(st.number_input("Energy weight", 0.0, 2.0, ENERGY_WEIGHT, step=0.05, key="layers_energy"))
-        prototype_rate = float(st.number_input("Prototype learning rate", 0.001, 1.0, PROTOTYPE_RATE, step=0.01, format="%.3f", key="layers_prototype_rate"))
-        st.subheader("Data settings")
-        scenario = st.selectbox("Scenario", list(SCENARIOS), key="layers_scenario")
-        preset = SCENARIOS[scenario]
-        samples = int(st.number_input("Samples", 100, 5000, 900, step=100, key="layers_samples"))
-        features = int(st.number_input("Features", 2, 30, preset["num_features"], key="layers_features"))
-        clusters = int(st.number_input("Clusters", 2, 20, preset["num_clusters"], key="layers_clusters"))
-        seed = int(st.number_input("Seed", 0, 9999, 123, key="layers_seed"))
-    config = dict(preset, num_samples=samples, num_features=features, num_clusters=clusters)
-
-    with right:
-        st.subheader("Data")
-        frame, meta, unchanged = edit_table(
-            f"layers_{scenario}",
-            (scenario, samples, features, clusters, seed),
-            lambda: generate_frame(config, seed),
+    classes = max(2, int(truth.max()) + 1)
+    with inside:
+        model_sections(
+            "layers",
+            {
+                f"{name} in a classifier": ModelView(lambda name=name: build_classifier(
+                    name, x.shape[1], classes, supervised["hidden"], supervised["energy_weight"], supervised["prototype_rate"]
+                ))
+                for name in layers or LAYER_NAMES
+            },
+            {"The clustering layer": build_layer, "The classifier around it": build_classifier},
         )
-        st.caption("Columns F0, F1, ... are features; label is the true cluster (-1 for outliers) and is used for the classifier.")
-
-        frame = frame.dropna(subset=[c for c in frame.columns if c != "label"])
-        features_only = frame[[c for c in frame.columns if c != "label"]]
-        x = features_only.to_numpy(dtype=float)
-        truth = frame["label"].fillna(-1).to_numpy(dtype=int) if "label" in frame else np.zeros(len(x), dtype=int)
+    with results:
         if not layers:
             st.warning("Choose at least one layer.")
-        elif supervised_on and np.sum(truth >= 0) == 0:
+        elif supervised_on and not np.any(truth >= 0):
             st.warning("The classifier needs at least one labelled row.")
         else:
-            supervised = (
-                dict(
-                    epochs=supervised_epochs, batch=supervised_batch, learning_rate=learning_rate, hidden=hidden,
-                    energy_weight=energy_weight, prototype_rate=prototype_rate,
-                )
-                if supervised_on
-                else None
-            )
             unsupervised = dict(epochs=epochs, batch=batch, temperature=temperature, anneal=anneal)
-            run_panel("layers", train, x, truth, scenario, layers, clusters, unsupervised, supervised)
-
-    with diagram:
-        with st.expander("Model structure", expanded=True):
-            name = st.selectbox("Layer", LAYER_NAMES, key="layers_diagram")
-            classes = max(2, int(truth.max()) + 1) if len(truth) else 2
-            net = build_classifier(name, x.shape[1], classes, hidden, energy_weight, prototype_rate)
-            show_diagram(plot_network(net, figsize=(5, 5)).figure)
+            run_panel("layers", train, x, truth, scenario, layers, config["num_clusters"], unsupervised,
+                      supervised if supervised_on else None, label="Train")

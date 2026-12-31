@@ -9,15 +9,9 @@ from numpy.typing import NDArray
 
 from polyergalio.models.constants import EPSILON
 from polyergalio.models.layers.basic_layers import Layer
+from polyergalio.models.validation import check_range
+from polyergalio.models.layers.layer_constants import DecompositionForm
 from polyergalio.utilities import init_standardize, standardize, unstandardize, update_running_standardize
-
-
-OUTPUT_FORMS = ("orthogonalized", "whitened", "projection")
-
-class DecompositionForm(Enum):
-    ORTHO = "orthogonalized"
-    WHITENED = "whitened"
-    PROJECTION = "projection"
 
 
 class IncrementalSVDLayer(Layer):
@@ -42,6 +36,7 @@ class IncrementalSVDLayer(Layer):
     Early batches are projected with factors that have seen little data, so will be unstable early.
     Start with a larger batch, or set decay_rate below 1 so the early statistics fade.
     """
+    grows = True
     parameter_names = ()
     state_names = (
         "singular_values", "eigenvectors", "num_seen_samples", "energy", "eigenvector_change", "frozen",
@@ -63,7 +58,7 @@ class IncrementalSVDLayer(Layer):
         Parameters
         ----------
         input_dimension : size of the last axis
-        num_components : rank projections num_kept, at most input_dimension (identity)
+        num_components : rank projections kept, at most input_dimension (identity)
         output_dimension : width of the output, at most num_components below input_dimension.
         output_form : "orthogonalized", "whitened" or "projection"
         standardize : subtract the moving mean and divide by the moving std of the projected rows; they are tracked either way
@@ -75,8 +70,7 @@ class IncrementalSVDLayer(Layer):
         self.num_components = input_dimension if num_components is None else num_components
         self.output_dimension = output_dimension = input_dimension if output_dimension is None else output_dimension
 
-        if not 0 < self.num_components <= input_dimension:
-            raise ValueError(f"num_components must be in [1, {input_dimension}], got {num_components}")
+        check_range("num_components", self.num_components, 1, input_dimension)
         if self.output_dimension < input_dimension and self.output_dimension > self.num_components:
             raise ValueError(f"output_dimension {output_dimension} needs num_components of at least as many")
 

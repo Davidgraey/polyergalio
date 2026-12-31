@@ -119,7 +119,7 @@ def plot_model_diagnostics(
             idx, flat_pred[idx], alpha=0.3, s=10, c="steelblue", label="pred"
         )
         ax_pred.set_title(f"Pred vs Target  (elementwise acc={acc:.3f})")
-        ax_pred.legend(fontsize=8)
+        ax_pred.legend()
         ax_pred.set_xlabel("(sample, class) index")
         ax_pred.set_ylabel("active")
     else:
@@ -134,7 +134,7 @@ def plot_model_diagnostics(
             idx, pred_classes[idx], alpha=0.3, s=14, c="steelblue", label="pred"
         )
         ax_pred.set_title(f"Pred vs Target  (acc={acc:.3f})")
-        ax_pred.legend(fontsize=8)
+        ax_pred.legend()
         ax_pred.set_xlabel("sample")
         ax_pred.set_ylabel("class")
 
@@ -153,7 +153,7 @@ def plot_model_diagnostics(
         color="steelblue",
     )
     ax_bar.set_xticks(x_pos)
-    ax_bar.set_xticklabels(feature_labels, fontsize=9)
+    ax_bar.set_xticklabels(feature_labels)
     ax_bar.set_ylabel("Normalised magnitude")
     ax_bar.set_title("True vs Learned Feature Importance (normalised)")
     ax_bar.legend()
@@ -172,9 +172,9 @@ def plot_model_diagnostics(
             [i, i], [_true[i], learned[i]], color="grey", linewidth=0.8, alpha=0.6
         )
     ax_signed.set_xticks(x_pos)
-    ax_signed.set_xticklabels(feature_labels, fontsize=8)
+    ax_signed.set_xticklabels(feature_labels)
     ax_signed.set_title("Signed Weights (true vs learned)")
-    ax_signed.legend(fontsize=8)
+    ax_signed.legend()
     ax_signed.axhline(0, color="grey", linewidth=0.5)
 
     ax_err = fig.add_subplot(gs[2, 1])
@@ -182,7 +182,7 @@ def plot_model_diagnostics(
     colors = ["coral" if e < 0 else "steelblue" for e in errors_vec]
     ax_err.bar(x_pos, errors_vec, color=colors, alpha=0.7)
     ax_err.set_xticks(x_pos)
-    ax_err.set_xticklabels(feature_labels, fontsize=8)
+    ax_err.set_xticklabels(feature_labels)
     ax_err.set_title("Weight Error (learned − true)")
     ax_err.axhline(0, color="grey", linewidth=0.5)
 
@@ -191,7 +191,7 @@ def plot_model_diagnostics(
     plt.setp(stemlines, linewidth=1.2, color="grey")
     plt.setp(markerline, markersize=5, color="coral")
     ax_abs.set_xticks(x_pos)
-    ax_abs.set_xticklabels(feature_labels, fontsize=8)
+    ax_abs.set_xticklabels(feature_labels)
     ax_abs.set_title("|Weight Error|")
     ax_abs.set_ylabel("absolute error")
 
@@ -226,45 +226,45 @@ def plot_prediction_scatter(
 
 
 def plot_relative_weights(
-    true_importance: NDArray,
+    true_weights: NDArray,
     rwa_importance: NDArray,
     class_labels: Optional[list] = None,
     title: str = "Relative Weight Analysis",
 ) -> None:
     """
-    True vs RWA-estimated feature importance, each normalised to [0, 1] by
-    its own max magnitude.
+    Squared true weights vs RWA importance, each normalised by its own max.
+
+    RWA apportions R-squared, which scales with the squared weight.
 
     One bar chart when rwa_importance is 1D (a single target). A grid of
-    one subplot per class -- all sharing the same true_importance reference
-    bars -- when rwa_importance carries a class axis (features, classes),
-    e.g. multiclass or multilabel RWA.
+    one subplot per class when rwa_importance carries a class axis, each
+    compared with its own column of true_weights when that is 2D.
 
     Parameters
     ----------
-    true_importance : (features,) reference |weight| magnitudes
-    rwa_importance : (features,) or (features, classes) RWA-estimated importance
+    true_weights : (features,) or (features, classes) planted weights
+    rwa_importance : (features,) or (features, classes) RWA importance
     class_labels : label per class, defaults to "class {i}"; only used
         when rwa_importance is 2D
     title : figure title
     """
-    true_importance = np.abs(np.ravel(true_importance))
+    true_squared = np.asarray(true_weights, dtype=float) ** 2
     rwa_importance = np.asarray(rwa_importance)
-    n_features = len(true_importance)
+    n_features = true_squared.shape[0]
     feature_labels = [f"F{i}" for i in range(n_features)]
-    norm_true = true_importance / (true_importance.max() + EPSILON)
 
-    def _draw(ax, rwa_column, subtitle):
+    def _draw(ax, true_column, rwa_column, subtitle):
+        norm_true = true_column / (true_column.max() + EPSILON)
         norm_rwa = np.abs(rwa_column) / (np.abs(rwa_column).max() + EPSILON)
-        ax.barh(range(n_features), norm_true, alpha=0.75, color="steelblue", label="true |weight|")
+        ax.barh(range(n_features), norm_true, alpha=0.75, color="steelblue", label="true w$^2$")
         ax.barh(range(n_features), norm_rwa, alpha=0.5, color="coral", label="RWA")
         ax.set_yticks(range(n_features))
-        ax.set_yticklabels(feature_labels, fontsize=8)
+        ax.set_yticklabels(feature_labels)
         ax.set_title(subtitle)
 
     if rwa_importance.ndim == 1:
         fig, ax = plt.subplots(figsize=(6, 4))
-        _draw(ax, rwa_importance, title)
+        _draw(ax, true_squared, rwa_importance, title)
         ax.legend()
     else:
         n_classes = rwa_importance.shape[-1]
@@ -273,7 +273,8 @@ def plot_relative_weights(
         rows = int(np.ceil(n_classes / cols))
         fig, axes = plt.subplots(rows, cols, figsize=(4 * cols, 3 * rows), squeeze=False)
         for class_idx, ax in zip(range(n_classes), axes.flat):
-            _draw(ax, rwa_importance[:, class_idx], class_labels[class_idx])
+            true_column = true_squared[:, class_idx] if true_squared.ndim == 2 else true_squared
+            _draw(ax, true_column, rwa_importance[:, class_idx], class_labels[class_idx])
         for ax in axes.flat[n_classes:]:
             ax.axis("off")
         axes.flat[0].legend()

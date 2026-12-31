@@ -1,5 +1,5 @@
 # up-import our encoders
-from polyergalio.encoders.encoders import Processor
+from polyergalio.encoders.encoder_types import Processor
 from polyergalio.encoders.audio_encoders import AudioProcessor
 from polyergalio.encoders.categorical_encoders import CategoricalProcessor
 from polyergalio.encoders.chronologic_encoders import TimeCycleProcessor, TimeAbsoluteProcessor

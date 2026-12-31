@@ -1,92 +1,109 @@
 """
 Text distortion example.
 
-Fits a small SentencePiece tokenizer and a TextProcessor
-(polyergalio.encoders) on a synthetic corpus, then applies every
-implemented self-supervised distortion -- CLOZE, REPLACED_TOKEN,
-SPAN_BOUNDARY, TOKEN_DELETION, TEXT_INFILLING, NEXT_SENTENCE -- to the
-same sentences, printing the original once and each distortion's output
-beneath it.
+Applies every distortion of the generators' "text" task -- CLOZE,
+REPLACED_TOKEN, SPAN_BOUNDARY, TOKEN_DELETION, TEXT_INFILLING,
+NEXT_SENTENCE -- to the same sentences, printing the original once and
+each distortion's output beneath it. The sentences are the reference text's
+first lines, then generated ones; one tokenizer covers both.
+
+Figure: the same sentence under every distortion, with what the model has to find or fill highlighted.
 
 Run: python text_distortions_example.py
 """
 
-import tempfile
 from pathlib import Path
 
-from polyergalio.encoders.text_encoders import DistortionTask, TextProcessor
-from polyergalio.encoders.tokenizer import SentencePieceTokenizer, fit_tokenizer
+from matplotlib.figure import Figure
+
+from example_utilities import show_figures
+from polyergalio.encoders.text_encoders import TextProcessor
+from polyergalio.generators import RandomDatasetGenerator
+from polyergalio.generators.generator_constants import TextTask
+from polyergalio.generators.text_tasks import build_text_processor
+from polyergalio.visuals.explanation_visuals import plot_token_scores
 
 VOCAB_SIZE = 2000
 MAX_LENGTH = 32
 RANDOM_SEED = 0
 NUM_SHOWN = 3
+NUM_GENERATED_TEXTS = 200
 
-CORPUS = open("examples/text_reference.txt", "r").readlines()
+CORPUS = Path(__file__).with_name("text_reference.txt").read_text().splitlines()
 
+DETECTION_TASKS = (TextTask.REPLACED_TOKEN, TextTask.TOKEN_DELETION)
+QUESTIONS = {
+    TextTask.CLOZE: "which token was masked?",
+    TextTask.REPLACED_TOKEN: "which tokens were swapped for others?",
+    TextTask.SPAN_BOUNDARY: "what stood in the masked span, judging from its edges?",
+    TextTask.TOKEN_DELETION: "where is a token missing?",
+    TextTask.TEXT_INFILLING: "how many tokens, and which, does each mask stand for?",
+    TextTask.NEXT_SENTENCE: "does the second part follow the first?",
+}
 TASKS = (
-    DistortionTask.CLOZE,
-    DistortionTask.REPLACED_TOKEN,
-    DistortionTask.SPAN_BOUNDARY,
-    DistortionTask.TOKEN_DELETION,
-    DistortionTask.TEXT_INFILLING,
-    DistortionTask.NEXT_SENTENCE,
+    TextTask.CLOZE,
+    TextTask.REPLACED_TOKEN,
+    TextTask.SPAN_BOUNDARY,
+    TextTask.TOKEN_DELETION,
+    TextTask.TEXT_INFILLING,
+    TextTask.NEXT_SENTENCE,
 )
 
 
-def fit_text_tokenizer(corpus: list[str]) -> SentencePieceTokenizer:
-    """Fit a SentencePiece tokenizer on the corpus and load it."""
-    with tempfile.TemporaryDirectory() as workdir:
-        model_path = fit_tokenizer(
-            corpus,
-            model_prefix=str(Path(workdir) / "distortions_tokenizer"),
-            vocab_size=VOCAB_SIZE,
-            hard_vocab_limit=False,
-        )
-        return SentencePieceTokenizer(model_path)
-
-
-def piece_line(tokenizer: SentencePieceTokenizer, ids) -> str:
-    """Space-joined piece string for a sequence of ids, special tokens included."""
-    return " ".join(tokenizer.id_to_piece(int(token_id)) for token_id in ids)
-
-
-def original_line(processor: TextProcessor, tokenizer: SentencePieceTokenizer, text: str) -> str:
-    """The undistorted [CLS] text [SEP] sequence, as one readable line."""
-    return piece_line(tokenizer, processor.single_sequence(text))
-
-
-def distorted_tokens(processor: TextProcessor, tokenizer: SentencePieceTokenizer, task: DistortionTask, text: str) -> list[tuple[str, bool]]:
+def text_rows(data: RandomDatasetGenerator, processor: TextProcessor, task: TextTask,
+              texts: list[str]) -> list[list[tuple[str, bool]]]:
     """
-    One distortion's output sequence as (piece, is_target) pairs -- is_target
-    marks the positions the task scores (target_mask), i.e. what to
-    highlight as "distorted": a [MASK], a replaced or deleted token, an
-    infilled span, or NEXT_SENTENCE's [CLS].
+    Every text under one task as (piece, is_target) pairs, padding dropped. is_target marks what the model has to find
+    or fill: a [MASK], a replaced token, the token a deletion was next to, or NEXT_SENTENCE's [CLS].
     """
-    sample = processor.distort(text, task)
-    pieces = [tokenizer.id_to_piece(int(token_id)) for token_id in sample["input_ids"]]
-    return list(zip(pieces, sample["target_mask"].astype(bool).tolist()))
+    ids, labels, meta = data.generate("text", text_task=task, texts=texts, processor=processor, verbose=False)
+    targets = meta["target_mask"].astype(bool)
+    if task in DETECTION_TASKS:
+        targets = targets & (labels == 1)
+    rows = []
+    for row, real, scored in zip(ids, meta["attention_mask"].astype(bool), targets):
+        pieces = [processor.tokenizer.id_to_piece(int(token_id)) for token_id in row[real]]
+        rows.append(list(zip(pieces, scored[real].tolist())))
+    return rows
 
 
-def distorted_line(processor: TextProcessor, tokenizer: SentencePieceTokenizer, task: DistortionTask, text: str) -> str:
-    """One distortion's output sequence, as one readable line."""
-    return " ".join(piece for piece, _ in distorted_tokens(processor, tokenizer, task, text))
+def original_lines(data: RandomDatasetGenerator, processor: TextProcessor, texts: list[str]) -> list[str]:
+    """The undistorted [CLS] text [SEP] sequences, one readable line each."""
+    return [row_line(row) for row in text_rows(data, processor, TextTask.RECONSTRUCTION, texts)]
+
+
+def row_line(row: list[tuple[str, bool]]) -> str:
+    return " ".join(piece for piece, _ in row)
+
+
+def plot_distortions(original: str, by_task: dict[TextTask, list[tuple[str, bool]]]) -> Figure:
+    """One sentence under each task, with what the model has to find or fill highlighted."""
+    rows = [original.split(" ")] + [[piece for piece, _ in row] for row in by_task.values()]
+    scores = [[0.0] * len(rows[0])] + [[float(target) for _, target in row] for row in by_task.values()]
+    titles = ["original"] + [f"{task.value}: {QUESTIONS[task]}" for task in by_task]
+    return plot_token_scores(rows, scores, titles, "Highlighted: what the model has to find or fill", limit=1.0, score_label="target")
 
 
 def main():
-    tokenizer = fit_text_tokenizer(CORPUS)
-    processor = TextProcessor(tokenizer, max_length=MAX_LENGTH, tasks=TASKS, random_seed=RANDOM_SEED)
-    processor.fit(CORPUS)
+    data = RandomDatasetGenerator(random_seed=RANDOM_SEED)
+    generated, _, _ = data.generate("text", num_samples=NUM_GENERATED_TEXTS)
+    corpus = CORPUS + generated
+    processor = build_text_processor(corpus, VOCAB_SIZE, MAX_LENGTH, random_seed=RANDOM_SEED)
 
-    sentences = CORPUS[:NUM_SHOWN]
-    print("original")
-    for i, text in enumerate(sentences, start=1):
-        print(f"  {i}. {original_line(processor, tokenizer, text)}")
+    for label, texts in (("reference text", CORPUS[:NUM_SHOWN]), ("generated sentences", generated[:NUM_SHOWN])):
+        print(f"\n=== {label} ===\noriginal")
+        for i, line in enumerate(original_lines(data, processor, texts), start=1):
+            print(f"  {i}. {line}")
+        for task in TASKS:
+            print(f"\n{task.value}")
+            for i, row in enumerate(text_rows(data, processor, task, texts), start=1):
+                print(f"  {i}. {row_line(row)}")
 
-    for task in TASKS:
-        print(f"\n{task.value}")
-        for i, text in enumerate(sentences, start=1):
-            print(f"  {i}. {distorted_line(processor, tokenizer, task, text)}")
+    texts = generated[:NUM_SHOWN]
+    show_figures("text_distortions", {
+        "tasks": plot_distortions(original_lines(data, processor, texts)[0],
+                                  {task: text_rows(data, processor, task, texts)[0] for task in TASKS}),
+    })
 
 
 if __name__ == "__main__":

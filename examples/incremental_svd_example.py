@@ -19,19 +19,34 @@ them. Parts 1 and 2 use data normalized up front, part 3 puts a StandardizeLayer
    batches arrive; freeze() so extra epochs over the same rows leave the factors and counts alone.
 5. Shapes: the shape of every array a merge and a forward pass handle, for a full-width layer and a reduced one.
 
+Figures
+    convergence : how far each batch turns the eigenvectors, and their match with the one-shot decomposition
+    components : which features each component mixes, and the variance it explains
+    decay : what decay_rate remembers and forgets when the covariance changes
+    forms : the first two columns of each output form
+    shapes : the arrays of a merge and a forward pass, drawn to scale
+
 Run: python incremental_svd_example.py
 """
 
-import numpy as np
 from typing import Optional
 
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.figure import Figure
+from matplotlib.patches import Patch
+
+from example_utilities import seed_layers, show_figures
 from polyergalio.composite_model import Composite
+from polyergalio.generators import RandomDatasetGenerator
 from polyergalio.models.layers import FullyConnectedLayer, StandardizeLayer
 from polyergalio.models.model_loss import MSELoss
 from polyergalio.models.network import Network
 from polyergalio.models.optimizers import SGD
 from polyergalio.models.layers.decomposition_layer import IncrementalSVDLayer
 from polyergalio.utilities import standardize_data
+from polyergalio.visuals.figure_utils import panel_grid, shared_legend
 
 NUM_SAMPLES = 3000
 NUM_FEATURES = 8
@@ -45,27 +60,9 @@ LEARNING_RATE = 0.05
 CHANGE_TOLERANCE = 0.02
 EXTRA_EPOCHS = 3
 NOISE = 0.1
-
-
-def make_data(rng: np.random.Generator, num_samples: int = NUM_SAMPLES, num_features: int = NUM_FEATURES) -> np.ndarray:
-    """Correlated features with a large offset."""
-    mixing = rng.normal(size=(num_features, num_features))
-    return rng.normal(size=(num_samples, num_features)) @ mixing + 5 * rng.normal(size=num_features)
-
-
-def make_drift_data(
-    rng: np.random.Generator, num_samples: int = NUM_SAMPLES, num_features: int = NUM_FEATURES
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Returns
-    -------
-    rows whose covariance changes halfway, and the second half alone
-    """
-    halves = [
-        rng.normal(size=(num_samples // 2, num_features)) @ rng.normal(size=(num_features, num_features))
-        for _ in range(2)
-    ]
-    return np.vstack(halves), halves[1]
+FORMS = ("orthogonalized", "whitened", "projection")
+BLOCK_COLORS = {"data": "#9ecae1", "factor": "#a1d99b", "core": "#fdd0a2", "empty": "#e0e0e0", "out": "#bcbddc"}
+BLOCK_MEANINGS = {"data": "incoming data", "factor": "held factor", "core": "residual core", "empty": "zeros", "out": "output"}
 
 
 def one_shot(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -100,8 +97,9 @@ def compare_batch_sizes(x: np.ndarray) -> None:
     print(f"explained variance ratio: {np.round(layer.explained_variance_ratio, 3)}\n")
 
 
-def compare_decay(rng: np.random.Generator) -> None:
-    x, recent = make_drift_data(rng)
+def compare_decay(x: np.ndarray, half: np.ndarray) -> None:
+    """Streams rows whose covariance changes where `half` turns from 0 to 1."""
+    recent = x[half == 1]
     recent_top = np.linalg.eigh(recent.T @ recent)[1][:, -1]
     print("covariance changes halfway; |cos| of the top eigenvector with the recent half's")
     for rate in DECAY_RATES:
@@ -164,7 +162,7 @@ def compare_networks(x: np.ndarray, rng: np.random.Generator) -> None:
 def compare_forms(x: np.ndarray) -> None:
     values = one_shot(x)[0]
     print("output forms, unstandardized: variance of each output column")
-    for form in ("orthogonalized", "whitened", "projection"):
+    for form in FORMS:
         layer = stream(IncrementalSVDLayer(NUM_FEATURES, output_form=form, standardize=False), x, 100, 100).eval()
         print(f"  {form:>14}: {np.round(layer.forward(x).var(axis=0), 3)}")
     print(f"  eigenvalues:    {np.round(values, 3)}\n")
@@ -227,15 +225,155 @@ def show_shapes(x: np.ndarray) -> None:
     print()
 
 
+def block(ax, x: float, y: float, rows: int, cols: int, text: str, kind: str) -> tuple[float, float]:
+    """A rectangle with its top left corner at (x, y), sides scaled by the square root of the dimensions."""
+    width, height = np.sqrt(max(cols, 3)), np.sqrt(max(rows, 3))
+    ax.add_patch(plt.Rectangle((x, y - height), width, height, facecolor=BLOCK_COLORS[kind], edgecolor="black", linewidth=0.8))
+    ax.text(x + width / 2, y - height / 2, f"{text}\n{rows} x {cols}", ha="center", va="center")
+    return width, height
+
+
+def frame_axes(ax, title: str, width: float, height: float) -> None:
+    ax.set_xlim(-1, width + 1)
+    ax.set_ylim(-height - 1, 1.5)
+    ax.set_aspect("equal")
+    ax.set_title(title)
+    ax.axis("off")
+
+
+def plot_shapes(layer: IncrementalSVDLayer, batch_rows: int) -> Figure:
+    """Block diagrams, sides scaled by the square root of each dimension: the merge core, the forward pass, the factors held."""
+    features, outputs = layer.input_dimension, layer.output_dimension
+    rank = layer.singular_values.size
+    width = min(features, batch_rows)
+    fig, axes = panel_grid(3, height=4)
+
+    left, top = block(axes[0], 0, 0, rank, rank, "diag(decay S)", "factor")
+    right = block(axes[0], left, 0, rank, batch_rows, "V'x", "data")[0]
+    bottom = block(axes[0], 0, -top, width, rank, "0", "empty")[1]
+    block(axes[0], left, -top, width, batch_rows, "R (QR of residual)", "core")
+    frame_axes(axes[0], "Merge core: SVD of this matrix folds in a batch", left + right, top + bottom)
+
+    x_width, x_height = block(axes[1], 0, 0, batch_rows, features, "x", "data")
+    axes[1].text(x_width + 0.6, -x_height / 2, "@", fontsize=16, ha="center", va="center")
+    t_width, t_height = block(axes[1], x_width + 1.2, 0, features, outputs, "transform", "factor")
+    axes[1].text(x_width + t_width + 1.8, -x_height / 2, "=", fontsize=16, ha="center", va="center")
+    z_width = block(axes[1], x_width + t_width + 2.4, 0, batch_rows, outputs, "z", "out")[0]
+    frame_axes(axes[1], "Forward pass", x_width + t_width + z_width + 2.4, max(x_height, t_height))
+
+    v_width, v_height = block(axes[2], 0, 0, features, rank, "V", "factor")
+    s_width = block(axes[2], v_width + 0.8, 0, rank, 1, "S", "factor")[0]
+    m_width = block(axes[2], v_width + s_width + 1.6, 0, outputs, 1, "means", "out")[0]
+    block(axes[2], v_width + s_width + m_width + 2.4, 0, outputs, 1, "stds", "out")
+    frame_axes(axes[2], "Held between batches", v_width + s_width + 2 * m_width + 3.2, v_height)
+
+    shared_legend(fig, [Patch(facecolor=color, edgecolor="black", label=BLOCK_MEANINGS[kind]) for kind, color in BLOCK_COLORS.items()])
+    return fig
+
+
+def stream_history(layer: IncrementalSVDLayer, x: np.ndarray, first: int, size: int, vectors: np.ndarray) -> pd.DataFrame:
+    """Feed x in training mode and record, after each batch, the eigenvector change, rank and alignment with the one-shot vectors."""
+    features = layer.input_dimension
+    history = []
+    for index, start in enumerate([0] + list(range(first, len(x), size))):
+        stop = first if index == 0 else min(start + size, len(x))
+        layer.forward(x[start:stop])
+        held = layer.eigenvectors.shape[1]
+        alignment = np.full(features, np.nan)
+        alignment[:held] = np.abs(np.sum(layer.eigenvectors * vectors[:, :held], axis=0))
+        history.append(
+            {"batch": index + 1, "rows": stop, "change": layer.eigenvector_change, "rank": held, **{f"cos{i}": a for i, a in enumerate(alignment)}}
+        )
+    return pd.DataFrame(history)
+
+
+def plot_convergence(history: pd.DataFrame, held: int) -> Figure:
+    """Per batch: how far the held eigenvectors turned, and how closely each matches the one-shot decomposition's."""
+    figure, (change, alignment) = plt.subplots(1, 2, figsize=(12, 5))
+    change.semilogy(history["rows"], history["change"].clip(lower=1e-6), marker=".", label="turn at each batch")
+    change.legend()
+    change.set(xlabel="rows fed", ylabel="radians", title="Turn of the eigenvectors at each batch")
+    for component in range(min(held, 6)):
+        alignment.plot(history["rows"], history[f"cos{component}"], label=f"component {component}")
+    alignment.set(xlabel="rows fed", ylabel="|cos|", ylim=(0, 1.03), title="Match with the one-shot eigenvectors")
+    alignment.legend()
+    figure.tight_layout()
+    return figure
+
+
+def plot_components(layer: IncrementalSVDLayer) -> Figure:
+    """What each component is made of: its loading on every feature, with the variance it explains."""
+    held = layer.singular_values.size
+    explained = layer.explained_variance_ratio
+    figure, (loadings, variance) = plt.subplots(1, 2, figsize=(12, 5), gridspec_kw={"width_ratios": [1.5, 1]})
+    limit = np.abs(layer.eigenvectors).max()
+    image = loadings.imshow(layer.eigenvectors.T, cmap="PRGn", vmin=-limit, vmax=limit, aspect="auto")
+    loadings.set_xticks(range(layer.input_dimension), [f"F{i}" for i in range(layer.input_dimension)])
+    loadings.set_yticks(range(held), [f"component {i}" for i in range(held)])
+    loadings.set_title("Which features each component mixes")
+    figure.colorbar(image, ax=loadings, label="loading")
+    variance.bar(range(held), explained, color="#118ab2", label="this component")
+    variance.plot(range(held), np.cumsum(explained), "k.-", label="running total")
+    variance.set(xlabel="component", ylabel="share of variance", ylim=(0, 1.05), title="Variance each component explains")
+    variance.legend()
+    figure.tight_layout()
+    return figure
+
+
+def plot_decay(x: np.ndarray, half: np.ndarray, rates: tuple = DECAY_RATES, batch: int = DRIFT_BATCH) -> Figure:
+    """|cos| of the held top eigenvector with each half's own, while the covariance changes halfway."""
+    tops = [np.linalg.eigh(x[half == side].T @ x[half == side])[1][:, -1] for side in (0, 1)]
+    figure, axes = panel_grid(len(rates), sharey=True)
+    for axis, rate in zip(axes, rates):
+        layer, rows, match = IncrementalSVDLayer(x.shape[1], decay_rate=rate).train(), [], []
+        for start in range(0, len(x), batch):
+            layer.forward(x[start:start + batch])
+            rows.append(min(start + batch, len(x)))
+            match.append([abs(layer.eigenvectors[:, 0] @ top) for top in tops])
+        for side, label in enumerate(("first half", "second half")):
+            axis.plot(rows, np.array(match)[:, side], label=f"match with the {label}")
+        axis.axvline(np.sum(half == 0), color="gray", linestyle="--", label="the covariance changes")
+        axis.set(title=f"decay_rate {rate:g}", xlabel="rows fed", ylim=(0, 1.03))
+    axes[0].set_ylabel("|cos| of the top eigenvector")
+    shared_legend(figure)
+    return figure
+
+
+def plot_forms(x: np.ndarray) -> Figure:
+    """The first two output columns of each form, without the final standardization."""
+    figure, axes = panel_grid(len(FORMS), columns=3, height=4.8)
+    for axis, form in zip(axes, FORMS):
+        layer = stream(IncrementalSVDLayer(x.shape[1], output_form=form, standardize=False), x, BATCH_SIZE, BATCH_SIZE).eval()
+        z = layer.forward(x)
+        axis.scatter(z[:, 0], z[:, 1], s=10, alpha=0.4, label="one row of data")
+        axis.set(title=f"{form}\ncorrelation {np.corrcoef(z[:, 0], z[:, 1])[0, 1]:+.2f}", xlabel="output 0", ylabel="output 1")
+    shared_legend(figure)
+    return figure
+
+
 def main():
-    rng = np.random.default_rng(0)
-    x = make_data(rng)
-    compare_batch_sizes(standardize_data(x))
-    compare_decay(rng)
-    compare_networks(x, rng)
-    compare_forms(standardize_data(x))
-    freeze_when_settled(standardize_data(x))
-    show_shapes(standardize_data(x))
+    seed_layers(0)
+    data = RandomDatasetGenerator(random_seed=0)
+    settings = dict(num_samples=NUM_SAMPLES, num_features=NUM_FEATURES, verbose=False)
+    x, _, _ = data.generate("factor", factor_task="correlated", **settings)
+    drifting, half, _ = data.generate("factor", factor_task="drift", **settings)
+    normalized = standardize_data(x)
+    compare_batch_sizes(normalized)
+    compare_decay(drifting, half)
+    compare_networks(x, data.rng)
+    compare_forms(normalized)
+    freeze_when_settled(normalized)
+    show_shapes(normalized)
+
+    layer = IncrementalSVDLayer(NUM_FEATURES).train()
+    history = stream_history(layer, normalized, BATCH_SIZE, BATCH_SIZE, one_shot(normalized)[1])
+    show_figures("incremental_svd", {
+        "convergence": plot_convergence(history, NUM_FEATURES),
+        "components": plot_components(layer),
+        "decay": plot_decay(drifting, half),
+        "forms": plot_forms(normalized),
+        "shapes": plot_shapes(layer, BATCH_SIZE),
+    })
 
 
 if __name__ == "__main__":

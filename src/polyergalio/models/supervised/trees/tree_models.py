@@ -293,7 +293,7 @@ class ExplainableBoostedTreeModel(FittedModel):
 
         Parameters
         ----------
-        x_data: (num_samples, dimension) feature matrix
+        x_data: (num_samples, input_dimension) feature matrix
         y_data: (num_samples) or (num_samples, class_dim)
 
         Returns

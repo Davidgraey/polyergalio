@@ -10,7 +10,7 @@ from numpy.typing import NDArray
 
 from polyergalio.models.activations import sigmoid, softmax
 from polyergalio.models.constants import LOG_TWO_PI, ClassificationTask, DECISION_TYPES, EPSILON
-from polyergalio.models.layers.model_heads.decision_utilities import decision_type_ids, masked_softmax
+from polyergalio.models.layers.model_heads.decision_utilities import decision_type_ids
 
 loss_dictionary, derivative_dictionary = {}, {}
 
@@ -165,7 +165,7 @@ class MultiStepLossWrapper(Loss):
         """
         Parameters
         ----------
-        prediction: (batch, length, steps, ...) from a SpectreCausalGenerator with num_future_steps > 1
+        prediction: (batch, length, steps, ...) from a CausalGeneratorBlock with depths
         targets: (batch, length, ...) the target at every position
         mask: (batch, length) or (batch, length, 1), 1 for a real position
 
@@ -631,7 +631,7 @@ class DecisionLoss(Loss):
         self.prediction = prediction
         self.targets = np.asarray(targets, dtype=int)
         self.token_mask = np.ones_like(prediction, dtype=bool) if mask is None else mask.astype(bool)
-        self.probabilities = masked_softmax(prediction, self.token_mask)
+        self.probabilities = softmax(prediction, mask=self.token_mask)
         self.onehot = np.eye(prediction.shape[-1])[self.targets]
 
         picked = np.take_along_axis(self.probabilities, self.targets[:, None], axis=-1)[:, 0]

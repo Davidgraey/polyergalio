@@ -15,7 +15,8 @@ from polyergalio.models.training.orchestration import Task
 from polyergalio.models.training.transport import receive_frame, receive_message, send_frame, send_message, sign
 from polyergalio.models.constants import ClassificationTask
 from polyergalio.models.model_loss import (
-    CosineLoss, CrossEntropyLoss, DifferenceLoss, Loss, MAELoss, MSELoss, RMSELoss, SparseCrossEntropyLoss, SSELoss,
+    CosineLoss, CrossEntropyLoss, DifferenceLoss, HuberLoss, Loss, MAELoss, MSELoss, RMSELoss, SparseCrossEntropyLoss,
+    SSELoss,
 )
 from polyergalio.models.network import Network
 from polyergalio.models.optimizers import Adam, Optimizer, SGD
@@ -26,7 +27,8 @@ OPTIMIZERS = {"SGD": SGD, "Adam": Adam}
 LOSSES = {
     loss.__name__: loss
     for loss in (
-        CosineLoss, CrossEntropyLoss, DifferenceLoss, MAELoss, MSELoss, RMSELoss, SparseCrossEntropyLoss, SSELoss
+        CosineLoss, CrossEntropyLoss, DifferenceLoss, HuberLoss, MAELoss, MSELoss, RMSELoss, SparseCrossEntropyLoss,
+        SSELoss,
     )
 }
 
@@ -174,7 +176,7 @@ class NodeLauncher:
             result = await asyncio.get_running_loop().run_in_executor(None, handler, task.payload)
             return {"task_id": task.task_id, "result": result}
         except Exception as error:
-            return {"task_id": task.task_id, "error": repr(error)}
+            return {"task_id": task.task_id, "error": "\n".join([repr(error), *getattr(error, "__notes__", [])])}
 
 
 if __name__ == "__main__":

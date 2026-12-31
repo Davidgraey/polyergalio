@@ -5,9 +5,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
-from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
+from matplotlib.lines import Line2D
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch, Patch
 from numpy.typing import NDArray
 from polyergalio.models.network import Network
+
+NODE_COLORS = {"input": "#ffd166", "layer": "#118ab2", "output": "#06d6a0"}
+SKIP_STYLE = dict(linestyle="--", color="#ef476f", linewidth=1.3)
 
 
 def plot_network(
@@ -19,6 +23,7 @@ def plot_network(
     box_width: float = 1.5,
     box_height: float = 0.8,
     fontsize: float = 8,
+    label_width: int = 14,
 ) -> Axes:
     """
     Draw the graph's nodes and edges, top to bottom.
@@ -44,6 +49,7 @@ def plot_network(
     y_spacing : vertical distance between rows
     box_width, box_height : node box size, in the same units as the spacing
     fontsize : label font size
+    label_width : characters before a label wraps
 
     Returns
     -------
@@ -71,11 +77,11 @@ def plot_network(
 
     for node, (x, y) in positions.items():
         is_output = node is network.output
-        color = "#ffd166" if node.is_source else ("#06d6a0" if is_output else "#118ab2")
+        color = NODE_COLORS["input" if node.is_source else "output" if is_output else "layer"]
         label = (
             node.name if node.is_source else f"{node.name}\n{type(node.layer).__name__}"
         )
-        label = "\n".join(textwrap.fill(line, width=14) for line in label.split("\n"))
+        label = "\n".join(textwrap.fill(line, width=label_width) for line in label.split("\n"))
         ax.add_patch(
             FancyBboxPatch(
                 (x - box_width / 2, y - box_height / 2),
@@ -87,7 +93,8 @@ def plot_network(
                 zorder=2,
             )
         )
-        ax.text(x, y, label, ha="center", va="center", fontsize=fontsize, zorder=3)
+        ax.text(x, y, label, ha="center", va="center", fontsize=fontsize, zorder=3,
+                color="white" if color == NODE_COLORS["layer"] else "black")
 
     # alternate curve direction per span so multiple skip edges of the same
     # length fan out instead of overlapping each other
@@ -106,7 +113,7 @@ def plot_network(
                 span_seen[span] = order + 1
                 sign = 1 if order % 2 == 0 else -1
                 rad = sign * (0.25 + 0.1 * (order // 2))
-                style = dict(linestyle="--", color="#ef476f", linewidth=1.3)
+                style = SKIP_STYLE
             else:
                 rad = 0.1
                 style = dict(linestyle="-", color="gray", linewidth=1.0)
@@ -128,6 +135,10 @@ def plot_network(
     ax.set_ylim(-max(rows) * y_spacing - box_height, box_height)
     ax.set_title(network.name)
     ax.axis("off")
+    handles = [Patch(facecolor=color, edgecolor="black", label=label) for label, color in NODE_COLORS.items()]
+    if span_seen:
+        handles.append(Line2D([], [], label="skips layers", **SKIP_STYLE))
+    ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncols=2, fontsize=fontsize, frameon=False)
     return ax
 
 
@@ -138,26 +149,26 @@ def plot_expert_routing(
     label_names: Optional[list] = None,
     bias_history: Optional[NDArray] = None,
     top_k: Optional[int] = None,
-    panel_size: tuple = (4.5, 4),
+    panel_size: tuple = (4.0, 4.8),
 ) -> Figure:
     """
-    Diagnostic panels for a MixtureOfExperts gate's routing decisions.
+    Diagnostic panels for a MOEBlock voter's routing decisions.
 
     Always draws expert load; adds a per-label routing heatmap and a bias
     trajectory panel when the data for them is given.
 
     Parameters
     ----------
-    gate_mask : (num_rows, num_routed_experts) bool, the gate's `.mask`
+    gate_mask : (num_rows, num_routed_experts) bool, the voter's `.mask`
         after a forward pass -- which experts each row was routed to
-    gate_weights : (num_rows, num_routed_experts), the MixtureOfExperts
-        layer's `.gate_weights` -- renormalised weight per expert, 0 where
+    gate_weights : (num_rows, num_routed_experts), the MOEBlock
+        layer's `.votes` -- the vote weight per expert, 0 where
         unrouted
     labels : (num_rows,) a category per row, e.g. the classification
         target. Omitted skips the per-label heatmap
     label_names : display name per unique label, in sorted label order.
         Defaults to the label values themselves
-    bias_history : (num_snapshots, num_routed_experts), the gate's
+    bias_history : (num_snapshots, num_routed_experts), the voter's
         `expert_bias` logged across training. Omitted or empty skips the
         bias trajectory panel
     top_k : experts routed per row, drawn as the fair-share reference line
@@ -179,10 +190,11 @@ def plot_expert_routing(
 
     load = gate_mask.mean(axis=0)
     ax = axes[0]
-    ax.bar(range(num_experts), load, color="#118ab2")
+    ax.bar(range(num_experts), load, color="#118ab2", label="routed here")
     if top_k:
         ax.axhline(top_k / num_experts, color="#ef476f", linestyle="--", label="fair share")
-        ax.legend(fontsize=8)
+    ax.set_ylim(0, 1.4 * max(load.max(), (top_k or 0) / num_experts))
+    ax.legend(loc="upper center")
     ax.set_xticks(range(num_experts))
     ax.set_xlabel("Expert")
     ax.set_ylabel("Fraction of rows routed")
@@ -201,7 +213,7 @@ def plot_expert_routing(
         ax.set_yticklabels(names)
         ax.set_xlabel("Expert")
         ax.set_title("Mean routing weight by label")
-        fig.colorbar(image, ax=ax, fraction=0.046)
+        fig.colorbar(image, ax=ax, fraction=0.046, label="vote weight")
 
     if has_bias:
         ax = axes[panel]
@@ -210,8 +222,7 @@ def plot_expert_routing(
         ax.set_xlabel("Logged step")
         ax.set_ylabel("expert_bias")
         ax.set_title("Load-balancing bias")
-        if num_experts <= 8:
-            ax.legend(fontsize=7)
+        ax.legend(ncols=-(-num_experts // 6))
 
     fig.tight_layout()
     return fig

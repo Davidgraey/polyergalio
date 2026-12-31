@@ -1,20 +1,37 @@
-import contextlib
-import itertools
+"""
+What stops a Spectre layer from looking exactly one step back: convergence over seeds, and the filter it finds.
 
+The task is the generators' "shift": noise in, the same noise one position later out. The exact answer is a filter with
+weight 1 at lag 1, which a gate over frequencies can express. But the FFT wraps around, so that filter also hands the
+last token to position 0, whose answer is 0. The bare layer finds the filter and then has to compromise; persistent
+memory tokens put a gap between the two ends, and its error keeps falling.
+
+Figures
+    convergence : held-out error of every seed as training runs, bare, with memory, and with wavelet refinement as well
+    filter_plain, filter_memory : the learned gate by frequency and by lag, beside the exact answer
+
+Run: python spectre_layer_convergence.py
+"""
 import numpy as np
+from matplotlib.figure import Figure
 
-from polyergalio.models.layers.spectre_layers import SpectreAttention
+from example_utilities import seed_layers, show_figures
+from polyergalio.generators import RandomDatasetGenerator
+from polyergalio.models.layers.attention.spectre_layers import SpectreAttention
 from polyergalio.models.optimizers import Adam
+from polyergalio.visuals.explanation_visuals import plot_spectral_gate
+from polyergalio.visuals.figure_utils import panel_grid, shared_legend
 
 SEQUENCE_LENGTH = 16
 FEATURES = 16
 HEADS = 2
 MEMORY_TOKENS = 4
 STEPS = 600
+READOUT_EVERY = 20
 BATCH_SIZE = 32
 LEARNING_RATE = 1e-2
 SEEDS = 8
-STUCK_THRESHOLD = 1e-3
+SOLVED_THRESHOLD = 1e-3
 
 CONFIGURATIONS = {
     "plain": {"memory_tokens": 0, "use_wrm": False},
@@ -23,65 +40,79 @@ CONFIGURATIONS = {
 }
 
 
-@contextlib.contextmanager
-def seeded_layers(seed):
-    """Make layer initialisation reproducible by patching RandomState."""
-    original = np.random.RandomState
-    counter = itertools.count(seed * 1000)
-    np.random.RandomState = lambda *args: original(*args) if args else original(next(counter))
-    try:
-        yield
-    finally:
-        np.random.RandomState = original
-
-
-def shift_dataset(samples, rng):
-    """Inputs are noise; targets are the inputs delayed by one position."""
-    x = rng.normal(size=(samples, SEQUENCE_LENGTH, FEATURES))
-    y = np.roll(x, 1, axis=1)
-    y[:, 0] = 0.0
+def draw_shifted(data: RandomDatasetGenerator, count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Noise, and the same noise delayed by one position."""
+    x, y, _ = data.generate(
+        "sequence", sequence_task="shift", num_samples=count, num_features=FEATURES,
+        min_seq_length=SEQUENCE_LENGTH, max_seq_length=SEQUENCE_LENGTH, verbose=False,
+    )
     return x, y
 
 
-def train(seed, memory_tokens, use_wrm):
-    """Train one layer and return the loss curve and held-out errors.
+def train(seed: int, **settings) -> tuple[SpectreAttention, list[float]]:
+    """
+    Fit one layer on fresh batches.
 
     Returns
     -------
-    tuple
-        Training losses, held-out mse on positions 1+, held-out mse on all positions.
+    the layer, and its held-out error every READOUT_EVERY steps; position 0, whose answer is 0, is left out
     """
-    rng = np.random.default_rng(100 + seed)
-    x_train, y_train = shift_dataset(256, rng)
-    x_test, y_test = shift_dataset(128, rng)
-    with seeded_layers(seed):
-        layer = SpectreAttention(
-            SEQUENCE_LENGTH, FEATURES, num_heads=HEADS,
-            memory_tokens=memory_tokens, use_wrm=use_wrm,
-        )
+    seed_layers(seed)
+    data = RandomDatasetGenerator(random_seed=100 + seed)
+    x_test, y_test = draw_shifted(data, 128)
+    layer = SpectreAttention(SEQUENCE_LENGTH, FEATURES, num_heads=HEADS, **settings)
     optimizer = Adam(LEARNING_RATE)
-    order = np.random.default_rng(seed)
-    losses = []
-    layer.train()
-    for _ in range(STEPS):
-        idx = order.integers(0, len(x_train), BATCH_SIZE)
+    errors = []
+    for step in range(STEPS + 1):
+        if step % READOUT_EVERY == 0:
+            layer.eval()
+            errors.append(float(((layer.forward(x_test) - y_test)[:, 1:] ** 2).mean()))
+        x, y = draw_shifted(data, BATCH_SIZE)
+        layer.train()
         layer.zero_gradients()
-        output = layer.forward(x_train[idx])
-        losses.append(np.mean((output - y_train[idx]) ** 2))
-        layer.backward(2 * (output - y_train[idx]) / output.size)
+        difference = layer.forward(x) - y
+        layer.backward(2 * difference / difference.size)
         optimizer.step(layer)
-    layer.eval()
-    error = (layer.forward(x_test) - y_test) ** 2
-    return np.array(losses), error[:, 1:].mean(), error.mean()
+    return layer, errors
+
+
+def plot_convergence(curves: dict[str, list[list[float]]]) -> Figure:
+    figure, axes = panel_grid(len(curves), columns=3, height=5, sharey=True)
+    for axis, (name, runs) in zip(axes, curves.items()):
+        for errors in runs:
+            solved = errors[-1] <= SOLVED_THRESHOLD
+            axis.semilogy(np.arange(len(errors)) * READOUT_EVERY, errors, color="#118ab2" if solved else "#ef476f", alpha=0.8,
+                          label="seed that solves it" if solved else "seed that does not")
+        axis.axhline(SOLVED_THRESHOLD, color="gray", linestyle="--", linewidth=1.2, label="solved below this")
+        axis.set(title=f"{name}:\n{sum(errors[-1] <= SOLVED_THRESHOLD for errors in runs)} of {len(runs)} below the line", xlabel="step")
+    axes[0].set_ylabel("held-out mean squared error")
+    shared_legend(figure)
+    return figure
+
+
+def draw_filter(layer: SpectreAttention, title: str) -> Figure:
+    """The layer's gate on fresh sequences, beside the filter that solves the task."""
+    x, _ = draw_shifted(RandomDatasetGenerator(random_seed=0), 64)
+    layer.train()
+    layer.forward(x)
+    lags = np.arange(layer.fft_length) - layer.fft_length // 2
+    return plot_spectral_gate(layer.gate, layer.fft_length, title, ideal=(lags == 1).astype(float))
 
 
 def main():
     print(f"{SEEDS} seeds, {STEPS} steps, Adam {LEARNING_RATE}")
-    print(f"{'config':12s} {'median':>9s} {'worst':>9s} {'stuck':>6s}")
+    print(f"{'configuration':14s} {'median':>9s} {'worst':>9s} {'solved':>7s}")
+    layers, curves = {}, {}
     for name, settings in CONFIGURATIONS.items():
-        errors = np.array([train(seed, **settings)[1] for seed in range(SEEDS)])
-        stuck = int(np.sum(errors > STUCK_THRESHOLD))
-        print(f"{name:12s} {np.median(errors):9.5f} {errors.max():9.4f} {stuck:>3d}/{SEEDS}")
+        layers[name], curves[name] = zip(*(train(seed, **settings) for seed in range(SEEDS)))
+        final = np.array([errors[-1] for errors in curves[name]])
+        print(f"{name:14s} {np.median(final):9.5f} {final.max():9.4f} {np.sum(final <= SOLVED_THRESHOLD):>4d}/{SEEDS}")
+
+    show_figures("spectre_convergence", {
+        "convergence": plot_convergence(curves),
+        "filter_plain": draw_filter(layers["plain"][0], "bare layer"),
+        "filter_memory": draw_filter(layers["memory"][0], f"with {MEMORY_TOKENS} memory tokens"),
+    })
 
 
 if __name__ == "__main__":

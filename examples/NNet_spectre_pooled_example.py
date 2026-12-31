@@ -6,7 +6,7 @@ learned positional readouts (num_latent_projections). The head flattens the K su
 followed by mean pooling, and for the text task also with reading the [CLS] position as BERT does.
 
 Tasks
-    next sentence       Generated stories (a subject carrying out one of four six-step routines). TextProcessor builds
+    next sentence       Generated stories (a subject carrying out one of 42 eight-step routines). TextProcessor builds
                         [CLS] A [SEP] B [SEP]; B is A's successor or a random corpus sentence. Needs which tokens
                         belong to A and B and the routine's order. Held-out stories use unseen subjects.
     marker position     Random tokens, one marker; the label is whether it lies in the first half of the real tokens.
@@ -16,58 +16,61 @@ Tasks
 Profile
     forward and backward time and memory of the mixers alone, on random input, with the Profiler.
 
+Figures
+    accuracy_<task> : training loss and held-out accuracy of every model, mean and range over seeds
+    marker : what each fixed-length model answers as the marker slides along the sequence, and the pooled model's readout
+        weights, which are what lets it tell positions apart
+    evidence : for sentence pairs, how much each word piece holds up "B follows A"
+    profile : time and memory of the two mixers
+
 Run: python NNet_spectre_pooled_example.py
 """
 
 import gc
-import tempfile
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
+import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.figure import Figure
+
+from example_utilities import seed_layers, show_figures, smooth
+from polyergalio.generators import RandomDatasetGenerator
 from polyergalio.encoders.text_encoders import TextProcessor
-from polyergalio.encoders.tokenizer import SentencePieceTokenizer, fit_tokenizer
-from polyergalio.models.embedding.embedding import TextEmbedding
+from polyergalio.generators.text_tasks import build_text_processor
+from polyergalio.models.activations import softmax
+from polyergalio.models.layers.embedding.embedding import TextEmbedding
 from polyergalio.models.layers.basic_layers import FullyConnectedLayer, RMSNormLayer
-from polyergalio.models.layers.mixture_layers import PoolingLayer
+from polyergalio.models.layers.mixture.mixture_layers import PoolingLayer
 from polyergalio.models.layers.operator_layers import FlattenLayer, MaskGather
-from polyergalio.models.layers.spectre_layers import SpectreAttention
+from polyergalio.models.layers.attention.spectre_layers import SpectreAttention
 from polyergalio.models.layers import SpectrePooledAttention
 from polyergalio.models.model_loss import SparseCrossEntropyLoss
 from polyergalio.models.network import Network
 from polyergalio.models.optimizers import Adam
 from polyergalio.profiling.profiling import Profiler
+from polyergalio.visuals.explanation_visuals import plot_token_scores
+from polyergalio.visuals.figure_utils import shared_legend
 
-TARGET_VOCAB_SIZE = 200
-SEQUENCE_LENGTH = 32
+NUM_TRAIN_STORIES = 2000
+NUM_HELD_OUT_STORIES = 500
+TARGET_VOCAB_SIZE = 2000
+SEQUENCE_LENGTH = 40
 HIDDEN_DIM = 32
 FFN_HIDDEN = 64
 NUM_HEADS = 4
 NUM_LATENTS = 1
 BATCH_SIZE = 32
-STEPS = 800
+STEPS = 1600
 LEARNING_RATE = 3e-3
-HELD_OUT_FRACTION = 0.25
 EVAL_PAIRS = 1024
 SEEDS = (0, 1, 2)
-MARKER_VALUE = 4.0
 
 PROFILE_LENGTH = 500
 PROFILE_HIDDEN = 960
 PROFILE_HEADS = 12
 PROFILE_BATCH = 4
-
-DETERMINERS = ("the", "a")
-ADJECTIVES = ("small", "large", "quiet", "loud", "red", "blue")
-NOUNS = ("cat", "dog", "bird", "fish", "fox", "owl")
-ROUTINES = (
-    ("wakes up", "eats breakfast", "walks to the market", "buys some bread", "returns home", "goes to sleep"),
-    ("opens the shop", "sweeps the floor", "greets a customer", "counts the coins", "closes the shop", "walks home"),
-    ("finds a seed", "digs a hole", "plants the seed", "waters the ground", "waits for rain", "picks a flower"),
-    ("hears a noise", "looks around", "climbs the tree", "spots a nest", "feeds the chicks", "flies away"),
-)
 
 TASKS = ("next sentence", "marker position", "marker position, fixed length")
 MODELS = {
@@ -86,57 +89,30 @@ def models_for(name: str) -> dict:
 
 @dataclass
 class Task:
-    """What a comparison needs: the models that apply, how to build one, and where batches come from."""
+    """What a comparison needs: the models that apply, how to build one, where batches come from, and a text task's tokenizer."""
 
     kinds: dict
     build: Callable
     draw: Callable
     eval_batch: dict
+    processor: Optional[TextProcessor] = None
 
 
 # -------------    data    ----------------------------------------------------
-def generate_stories(rng: np.random.Generator) -> tuple[list[str], list[str]]:
-    """
-    One story per subject and routine, split by subject.
-
-    Returns
-    -------
-    train, held_out : stories whose sentences are "the red cat wakes up." joined by spaces
-    """
-    subjects = [f"{det} {adj} {noun}" for det in DETERMINERS for adj in ADJECTIVES for noun in NOUNS]
-    order = rng.permutation(len(subjects))
-    cut = int(len(subjects) * (1 - HELD_OUT_FRACTION))
-
-    def tell(chosen: np.ndarray) -> list[str]:
-        return [" ".join(f"{subjects[i]} {step}." for step in routine) for i in chosen for routine in ROUTINES]
-
-    return tell(order[:cut]), tell(order[cut:])
-
-
-def fit_text_tokenizer(corpus: list[str]) -> SentencePieceTokenizer:
-    """Fit a SentencePiece tokenizer on the corpus and load it."""
-    with tempfile.TemporaryDirectory() as workdir:
-        model_path = fit_tokenizer(
-            corpus,
-            model_prefix=str(Path(workdir) / "pooled_tokenizer"),
-            vocab_size=TARGET_VOCAB_SIZE,
-            hard_vocab_limit=False,
-        )
-        return SentencePieceTokenizer(model_path)
-
-
-def sentence_batch(processor: TextProcessor, texts: list[str]) -> dict:
-    """A next_sentence batch as inputs, masks and is-next labels."""
-    batch = processor.distort_batch(texts, "next_sentence")
+def sentence_batch(data: RandomDatasetGenerator, processor: TextProcessor, stories: list[str], count: int) -> dict:
+    """[CLS] A [SEP] B [SEP] pairs from count random stories, with masks and is-next labels."""
+    inputs, labels, batch = data.generate(
+        "text", text_task="next_sentence", texts=stories, processor=processor, num_samples=count, verbose=False
+    )
     return {
-        "inputs": batch["input_ids"],
+        "inputs": inputs,
         "mask": batch["attention_mask"],
         "target_mask": batch["target_mask"],
-        "labels": batch["labels"][:, 0],
+        "labels": labels[:, 0],
     }
 
 
-def marker_batch(rng: np.random.Generator, count: int, length: int, hidden: int, fixed_length: bool) -> dict:
+def marker_batch(data: RandomDatasetGenerator, count: int, length: int, hidden: int, fixed_length: bool) -> dict:
     """
     Random tokens with one marker; the label is 1 if the marker is in the first half of the real tokens.
 
@@ -146,19 +122,17 @@ def marker_batch(rng: np.random.Generator, count: int, length: int, hidden: int,
     length, hidden : sequence length and feature width
     fixed_length : no padding if True, otherwise lengths between 5/8 of length and length
     """
-    x = rng.normal(size=(count, length, hidden))
-    x[:, :, 0] *= 0.5
-    low = max(2, int(length * 5 / 8))
-    lengths = np.full(count, length) if fixed_length else rng.integers(low, length + 1, size=count)
-    mask = (np.arange(length)[None] < lengths[:, None]).astype(float)
-    position = (rng.random(count) * lengths).astype(int)
-    x[np.arange(count), position, 0] = MARKER_VALUE
-    return {
-        "inputs": x * mask[..., None],
-        "mask": mask,
-        "target_mask": None,
-        "labels": (position < lengths / 2).astype(int),
-    }
+    shortest = length if fixed_length else max(2, int(length * 5 / 8))
+    inputs, labels, meta = data.generate(
+        "sequence",
+        sequence_task="marker",
+        num_samples=count,
+        min_seq_length=shortest,
+        max_seq_length=length,
+        num_features=hidden,
+        verbose=False,
+    )
+    return {"inputs": inputs, "mask": meta["padding_mask"].astype(float), "target_mask": None, "labels": labels}
 
 
 # -------------    networks    ------------------------------------------------
@@ -242,7 +216,7 @@ def accuracy(net: Network, batch: dict) -> float:
 
 
 def train(
-    net: Network, task: Task, rng: np.random.Generator, steps: int, learning_rate: float, checkpoints: tuple
+    net: Network, task: Task, data: RandomDatasetGenerator, steps: int, learning_rate: float, checkpoints: tuple
 ) -> tuple[dict, list]:
     """
     Train on fresh batches every step.
@@ -257,7 +231,7 @@ def train(
     net.train()
     for step in range(1, steps + 1):
         net.zero_gradients()
-        logits, labels = run_batch(net, task.draw(rng))
+        logits, labels = run_batch(net, task.draw(data))
         losses.append(float(loss_fn.forward(logits, labels)))
         net.backward(loss_fn.backward())
         optimizer.step(net)
@@ -290,57 +264,57 @@ def prepare_task(
     if latents > 1:
         kinds["pooled"] += f", K={latents}"
     if name == "next sentence":
-        stories, held_out = generate_stories(np.random.default_rng(seed))
-        tokenizer = fit_text_tokenizer(stories)
-        padding_idx = tokenizer.special_tokens.PAD
-        vocab_size = tokenizer.get_vocab_size()
-        train_processor = TextProcessor(tokenizer, max_length=length, tasks=("next_sentence",), random_seed=seed)
-        train_processor.fit(stories)
-        eval_processor = TextProcessor(tokenizer, max_length=length, tasks=("next_sentence",), random_seed=seed + 1)
-        eval_processor.fit(held_out)
-        picks = np.random.default_rng(seed + 2).integers(len(held_out), size=EVAL_PAIRS)
-
-        def draw(rng: np.random.Generator) -> dict:
-            return sentence_batch(train_processor, [stories[i] for i in rng.integers(len(stories), size=batch_size)])
+        data = RandomDatasetGenerator(random_seed=seed)
+        stories, _, corpus = data.generate(
+            "text", corpus="stories", num_samples=NUM_TRAIN_STORIES, num_held_out=NUM_HELD_OUT_STORIES, verbose=False
+        )
+        held_out = corpus["held_out"]
+        processor = build_text_processor(
+            stories, TARGET_VOCAB_SIZE, length, tasks=("next_sentence",), random_seed=seed
+        )
+        vocab_size, padding_idx = processor.vocab_size, processor.special.PAD
+        held_out_processor = build_text_processor(
+            held_out, max_seq_length=length, tokenizer=processor.tokenizer, tasks=("next_sentence",), random_seed=seed + 1
+        )
 
         return Task(
             kinds=kinds,
             build=lambda kind: build_text_model(kind, vocab_size, padding_idx, length, hidden, heads, latents),
-            draw=draw,
-            eval_batch=sentence_batch(eval_processor, [held_out[i] for i in picks]),
+            draw=lambda source: sentence_batch(source, processor, stories, batch_size),
+            eval_batch=sentence_batch(data, held_out_processor, held_out, EVAL_PAIRS),
+            processor=processor,
         )
 
     fixed_length = name == "marker position, fixed length"
-    eval_rng = np.random.default_rng(seed + 1)
     return Task(
         kinds=kinds,
         build=lambda kind: build_marker_model(kind, length, hidden, heads, latents),
-        draw=lambda rng: marker_batch(rng, batch_size, length, hidden, fixed_length),
-        eval_batch=marker_batch(eval_rng, EVAL_PAIRS, length, hidden, fixed_length),
+        draw=lambda source: marker_batch(source, batch_size, length, hidden, fixed_length),
+        eval_batch=marker_batch(RandomDatasetGenerator(random_seed=seed + 1), EVAL_PAIRS, length, hidden, fixed_length),
     )
 
 
 def compare_models(
     task: Task, kinds: list, steps: int, learning_rate: float, seeds: tuple, checkpoints: tuple
-) -> tuple[dict, dict, dict]:
+) -> tuple[dict, dict, dict, dict]:
     """
     Train each kind on the task for every seed.
 
     Returns
     -------
-    parameter counts, accuracy at each checkpoint (kind -> list over seeds of step -> accuracy), and loss curves
-    (kind -> list over seeds)
+    parameter counts, accuracy at each checkpoint (kind -> list over seeds of step -> accuracy), loss curves
+    (kind -> list over seeds), and the last seed's trained network of each kind
     """
-    parameters, accuracies, losses = {}, {}, {}
+    parameters, accuracies, losses, networks = {}, {}, {}, {}
     for kind in kinds:
         accuracies[kind], losses[kind] = [], []
         for seed in seeds:
             net = task.build(kind)
-            curve, loss_curve = train(net, task, np.random.default_rng(100 + seed), steps, learning_rate, checkpoints)
+            curve, loss_curve = train(net, task, RandomDatasetGenerator(random_seed=100 + seed), steps, learning_rate, checkpoints)
             accuracies[kind].append(curve)
             losses[kind].append(loss_curve)
-        parameters[kind] = net.num_parameters
-    return parameters, accuracies, losses
+        parameters[kind], networks[kind] = net.num_parameters, net
+    return parameters, accuracies, losses, networks
 
 
 def accuracy_table(task: Task, parameters: dict, accuracies: dict, checkpoints: tuple) -> list[dict]:
@@ -416,7 +390,7 @@ def profile_mixers(
                 "forward ms": float(np.median([t[0] for t in timings]) * 1e3),
                 "backward ms": float(np.median([t[1] for t in timings]) * 1e3),
                 "forward peak MB": forward.max_peak / 1e6,
-                "num_kept MB": forward.net_bytes / 1e6,
+                "kept MB": forward.net_bytes / 1e6,
                 "backward peak MB": backward.max_peak / 1e6,
             }
         )
@@ -424,6 +398,104 @@ def profile_mixers(
         del layer, output
         gc.collect()
     return rows
+
+
+# -------------    figures    -------------------------------------------------
+def plot_classification(task: Task, accuracies: dict, losses: dict, checkpoints: tuple, title: str) -> Figure:
+    """Training loss averaged over seeds, and held-out accuracy with its range over seeds."""
+    figure, (loss_axis, accuracy_axis) = plt.subplots(1, 2, figsize=(12, 5.2))
+    for kind, curves in accuracies.items():
+        loss_axis.semilogy(smooth(np.mean(losses[kind], axis=0)), label=task.kinds[kind], linewidth=1.2)
+        values = np.array([[curve[step] for step in checkpoints] for curve in curves])
+        accuracy_axis.plot(checkpoints, values.mean(axis=0), marker="o", label=task.kinds[kind])
+        accuracy_axis.fill_between(checkpoints, values.min(axis=0), values.max(axis=0), alpha=0.15)
+    accuracy_axis.axhline(0.5, color="gray", linestyle=":", linewidth=1, label="chance")
+    loss_axis.set(title=f"{title}: training loss", xlabel="step")
+    accuracy_axis.set(title="held-out accuracy", xlabel="step", ylim=(0.4, 1.02))
+    shared_legend(figure, columns=4)
+    return figure
+
+
+def marker_sweep(net: Network, length: int, hidden: int, samples: int = 64) -> np.ndarray:
+    """(length,) mean probability of "first half" with the marker at each position of the same background sequences."""
+    generator = RandomDatasetGenerator(random_seed=0)
+    background, _, meta = generator.generate(
+        "sequence", sequence_task="marker", num_samples=samples, min_seq_length=length, max_seq_length=length,
+        num_features=hidden, verbose=False,
+    )
+    rows = np.arange(samples)
+    marker = background[rows, meta["marker_positions"], 0].copy()
+    background[rows, meta["marker_positions"], 0] = 0.0
+    net.eval()
+    answers = []
+    for position in range(length):
+        inputs = background.copy()
+        inputs[:, position, 0] = marker
+        answers.append(softmax(net.forward(inputs, mask=np.ones((samples, length)))).reshape(samples, 2)[:, 1].mean())
+    return np.array(answers)
+
+
+def plot_marker(task: Task, networks: dict, length: int, hidden: int) -> Figure:
+    """Every model's answer against the marker's position, and the pooled model's readout weight per position."""
+    figure, (answer_axis, readout_axis) = plt.subplots(1, 2, figsize=(12, 5.2))
+    answer_axis.step(range(length), np.arange(length) < length / 2, where="mid", color="gray", linestyle="--", label="right answer")
+    for kind, net in networks.items():
+        answer_axis.plot(marker_sweep(net, length, hidden), marker=".", label=task.kinds[kind])
+    answer_axis.set(title="the answer as the marker slides along", xlabel="marker position", ylabel='P("first half")', ylim=(-0.03, 1.03))
+    answer_axis.legend()
+    if "pooled" in networks:
+        readout = networks["pooled"].node("mixer").layer.readout
+        for summary, head in np.ndindex(readout.shape[:2]):
+            readout_axis.plot(readout[summary, head], label=f"summary {summary}, head {head}")
+        readout_axis.axhline(1.0, color="gray", linestyle="--", label="mean pooling")
+        readout_axis.set(title="SpectrePooled: weight of each position in the summary", xlabel="position")
+        readout_axis.legend()
+    figure.tight_layout()
+    return figure
+
+
+def pair_evidence(net: Network, batch: dict, row: int, padding_idx: int) -> np.ndarray:
+    """(real tokens,) fall in the log-odds of "B follows A" when each token of one pair is hidden."""
+    length = int(batch["mask"][row].sum())
+    inputs, mask, target_mask = (np.repeat(batch[name][row][None], length + 1, axis=0) for name in ("inputs", "mask", "target_mask"))
+    positions = np.arange(length)
+    inputs[positions, positions], mask[positions, positions] = padding_idx, 0
+    net.eval()
+    logits = net.forward(inputs, mask=mask, target_mask=target_mask).reshape(length + 1, 2)
+    margin = logits[:, 1] - logits[:, 0]
+    return margin[-1] - margin[:-1]
+
+
+def plot_pairs(net: Network, task: Task, count: int = 3) -> Figure:
+    """Pairs that follow and pairs that do not, each token shaded by how much it supports "follows"."""
+    batch, tokenizer = task.eval_batch, task.processor.tokenizer
+    labels = np.asarray(batch["labels"]).reshape(-1)
+    rows = np.concatenate([np.flatnonzero(labels == 1)[:count], np.flatnonzero(labels == 0)[:count]])
+    net.eval()
+    follows = softmax(run_batch(net, batch)[0]).reshape(len(labels), 2)[:, 1]
+    tokens = [[tokenizer.id_to_piece(int(token)) for token in batch["inputs"][row][: int(batch["mask"][row].sum())]] for row in rows]
+    return plot_token_scores(
+        tokens, [pair_evidence(net, batch, row, task.processor.special.PAD) for row in rows],
+        [f"{'B follows A' if labels[row] else 'B is a random sentence'}; the model gives {follows[row]:.2f} to follows" for row in rows],
+        "Green speaks for \"B follows A\", red against it, in log-odds",
+        score_label="log-odds",
+    )
+
+
+def plot_profile(rows: list[dict]) -> Figure:
+    """Time and memory per call for each layer."""
+    figure, axes = plt.subplots(1, 2, figsize=(12, 5))
+    positions = np.arange(len(rows))
+    panels = (("forward ms", "backward ms"), ("forward peak MB", "kept MB", "backward peak MB"))
+    for axis, keys, title in zip(axes, panels, ("milliseconds per call", "megabytes per call")):
+        width = 0.8 / len(keys)
+        for index, key in enumerate(keys):
+            axis.bar(positions + (index - (len(keys) - 1) / 2) * width, [row[key] for row in rows], width, label=key)
+        axis.set_xticks(positions, [row["layer"] for row in rows])
+        axis.set_title(title)
+        axis.legend()
+    figure.tight_layout()
+    return figure
 
 
 # -------------    script    --------------------------------------------------
@@ -436,19 +508,30 @@ def print_accuracy(title: str, rows: list[dict]) -> None:
 
 
 def main():
+    seed_layers(0)
     checkpoints = checkpoints_for(STEPS)
+    figures = {}
     for name in TASKS:
         task = prepare_task(name)
-        parameters, accuracies, _ = compare_models(task, list(task.kinds), STEPS, LEARNING_RATE, SEEDS, checkpoints)
+        parameters, accuracies, losses, networks = compare_models(task, list(task.kinds), STEPS, LEARNING_RATE, SEEDS, checkpoints)
         print_accuracy(name, accuracy_table(task, parameters, accuracies, checkpoints))
+        label = name.replace(",", "").replace(" ", "_")
+        figures[f"accuracy_{label}"] = plot_classification(task, accuracies, losses, checkpoints, name)
+        if task.processor is not None:
+            figures["evidence"] = plot_pairs(networks["pooled"], task)
+        elif "fixed" in name:
+            figures["marker"] = plot_marker(task, networks, SEQUENCE_LENGTH, HIDDEN_DIM)
 
-    print(f"\nprofile: length {PROFILE_LENGTH}, hidden {PROFILE_HIDDEN}, {PROFILE_HEADS} model_heads, batch {PROFILE_BATCH}")
-    print(f"{'layer':26s} {'params':>9s} {'fwd ms':>8s} {'bwd ms':>8s} {'fwd MB':>8s} {'num_kept MB':>8s} {'bwd MB':>8s}")
-    for row in profile_mixers():
+    print(f"\nprofile: length {PROFILE_LENGTH}, hidden {PROFILE_HIDDEN}, {PROFILE_HEADS} heads, batch {PROFILE_BATCH}")
+    print(f"{'layer':26s} {'params':>9s} {'fwd ms':>8s} {'bwd ms':>8s} {'fwd MB':>8s} {'kept MB':>8s} {'bwd MB':>8s}")
+    profile = profile_mixers()
+    for row in profile:
         print(
             f"{row['layer']:26s} {row['parameters']:9d} {row['forward ms']:8.1f} {row['backward ms']:8.1f} "
-            f"{row['forward peak MB']:8.1f} {row['num_kept MB']:8.1f} {row['backward peak MB']:8.1f}"
+            f"{row['forward peak MB']:8.1f} {row['kept MB']:8.1f} {row['backward peak MB']:8.1f}"
         )
+    figures["profile"] = plot_profile(profile)
+    show_figures("spectre_pooled", figures)
 
 
 if __name__ == "__main__":

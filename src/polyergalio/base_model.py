@@ -23,24 +23,26 @@ state
     that get_state returns.
 
 parameters
-    The trainable subset of state. A parameter is an array, a scalar or another BasalEstimator. backward() sets
-    gradient_<name> for each one, and update_weights applies it as `member -= gradient`, the same statement for an
+    The trainable subset of state. A parameter is an array, a scalar or another BasalEstimator. backward() adds
+    to gradient_<name> for each one, and update_weights applies it as `member -= gradient`, the same statement for an
     array and for a sublayer. Parameters are part of the state, so they are never listed twice.
 
 caches and mode
-    Caches are forward-pass values num_kept for backward(). They are cleared by purge() and never persisted. Mode is
+    Caches are forward-pass values kept for backward(). They are cleared by purge() and never persisted. Mode is
     the training flag, which train() and eval() set on an estimator and every sublayer it holds.
 
 Serialization
     serialize() packages {"type", "version", "config", "state"}. Every subclass registers under its class name, and
     each family (a class that lists Serializable as a direct base) has its own registry, so deserialize() resolves
-    the saved type, constructs it from config, then restores state.
+    the saved type, constructs it from config, then restores state. Saved names that match are loaded and the rest are
+    listed in a warning, whereas set_state called directly raises.
 
 Writing a subclass
     Declare parameter_names and state_names with only the names the class adds; they accumulate down the
     hierarchy. Name every constructor argument after an attribute. Override get_state or set_state only when state
     is not a flat list of names, and update_weights only when an update is not a subtraction.
 """
+
 from __future__ import annotations
 
 import copy
@@ -57,6 +59,10 @@ from numpy.typing import NDArray
 from polyergalio import __version__
 from polyergalio.models.constants import ANY_SHAPE
 from polyergalio.utilities import count_elements
+from polyergalio.validation import StateError
+
+
+PAYLOAD_NAMES = frozenset({"type", "version", "config", "state"})
 
 
 # ===================================================================================================
@@ -80,7 +86,9 @@ def resolve_data_types(data_type, complex_data_type=None) -> tuple[type, type]:
         complex_data_type = np.result_type(float_type, np.complex64)
     complex_type = np.dtype(complex_data_type).type
     if not issubclass(complex_type, np.complexfloating):
-        raise ValueError(f"complex_data_type must be a numpy complex type, got {complex_data_type!r}")
+        raise ValueError(
+            f"complex_data_type must be a numpy complex type, got {complex_data_type!r}"
+        )
     return float_type, complex_type
 
 
@@ -99,6 +107,11 @@ def read_serialized(source: dict | str | os.PathLike) -> dict:
     return source
 
 
+def is_payload(value) -> bool:
+    """Whether value is serialize() output, rather than a bare state."""
+    return isinstance(value, dict) and PAYLOAD_NAMES <= value.keys()
+
+
 def read_members(owner: Serializable, names: tuple[str, ...], read: Callable) -> dict:
     """
     Map each name to the owner's attribute. A member that is itself Serializable is replaced by read(member).
@@ -111,28 +124,67 @@ def read_members(owner: Serializable, names: tuple[str, ...], read: Callable) ->
     }
 
 
-def write_members(owner: Serializable, names: tuple[str, ...], values: dict, write: Callable) -> None:
+def write_members(
+    owner: Serializable, names: tuple[str, ...], values: dict, write: Callable
+) -> None:
     """
     Restore the owner's attributes from {name: value}, which must hold exact names.
     A Serializable member receives write(member, value); an array is copied and keeps its dtype;
     anything else is assigned.
-    Nothing is written when the names do not match.
+    Nothing is written, and StateError is raised, when the names do not match. An array whose shape differs from the
+    current one is still loaded, with a warning, unless the owner grows.
     """
     kind = owner.__class__.__name__
     if not isinstance(values, dict):
-        raise ValueError(f"{kind}: expected a dict, got {type(values).__name__}")
+        raise StateError(f"{kind}: expected a dict, got {type(values).__name__}")
     unexpected = set(values) - set(names)
     missing = set(names) - set(values)
     if unexpected or missing:
-        raise ValueError(f"{kind}: unexpected names {sorted(unexpected)}, missing names {sorted(missing)}")
+        raise StateError(
+            f"{kind}: unexpected names {sorted(unexpected)}, missing names {sorted(missing)}"
+        )
     for name, value in values.items():
         current = getattr(owner, name)
         if isinstance(current, Serializable):
             write(current, value)
         elif isinstance(current, np.ndarray):
-            setattr(owner, name, np.array(value, dtype=current.dtype))
+            restored = np.array(value, dtype=current.dtype)
+            if restored.shape != current.shape and not owner.grows:
+                warnings.warn(f"{kind}.{name}: loaded shape {restored.shape} in place of {current.shape}")
+            setattr(owner, name, restored)
         else:
             setattr(owner, name, value)
+
+
+def match_members(owner: Serializable, saved: dict, path: str) -> dict:
+    """
+    The owner's current state with every saved value whose name matches, in the form set_state requires.
+    A Serializable member is matched name by name too. One saved as a full payload was already rebuilt for the
+    constructor, so its current state is kept.
+
+    Parameters
+    ----------
+    owner : object to match the saved state to
+    saved : state from an earlier get_state()
+    path : where owner sits in the object being restored, for the warning that lists the names left out
+    """
+    matched = owner.get_state()
+    if not isinstance(saved, dict):
+        warnings.warn(f"{path}: kept its new initialization, the saved state is a {type(saved).__name__}")
+        return matched
+    ignored = sorted(set(saved) - set(matched))
+    kept = sorted(set(matched) - set(saved))
+    if ignored or kept:
+        warnings.warn(f"{path}: saved names not loaded {ignored}, names left at their new initialization {kept}")
+    for name in matched.keys() & saved.keys():
+        if is_payload(saved[name]):
+            continue
+        member = getattr(owner, name, None)
+        if isinstance(member, Serializable):
+            matched[name] = match_members(member, saved[name], f"{path}.{name}")
+        else:
+            matched[name] = saved[name]
+    return matched
 
 
 # ===================================================================================================
@@ -148,11 +200,14 @@ class Serializable:
     state
     Subclasses list only the names they add
     declarations accumulate down the class hierarchy.
+    grows marks a class whose arrays change shape as it learns, so a saved shape may differ from a new object's
 
     serialize() packages {"type", "version", "config", "state"}. The config is what has to keep working if a
     constructor changes; the state is bare values (arrays or scalars) with no dependency on the class.
     """
+
     registry_name: Optional[str] = None
+    grows: bool = False
     state_names: tuple[str, ...] = ()
     declarations: tuple[str, ...] = ("state_names",)
     _registry: dict[str, type] = {}
@@ -160,7 +215,9 @@ class Serializable:
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         for attribute in cls.declarations:
-            inherited = tuple(name for base in cls.__bases__ for name in getattr(base, attribute, ()))
+            inherited = tuple(
+                name for base in cls.__bases__ for name in getattr(base, attribute, ())
+            )
             own = cls.__dict__.get(attribute, ())
             setattr(cls, attribute, tuple(dict.fromkeys(inherited + own)))
         if Serializable in cls.__bases__:
@@ -182,7 +239,9 @@ class Serializable:
         """The class registered under type_name in this family."""
         target = cls._registry.get(type_name)
         if target is None:
-            raise KeyError(f"nothing registered as {type_name!r}. Known: {sorted(cls._registry)}")
+            raise KeyError(
+                f"nothing registered as {type_name!r}. Known: {sorted(cls._registry)}"
+            )
         return target
 
     @classmethod
@@ -191,7 +250,9 @@ class Serializable:
         variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         parameters = inspect.signature(cls.__init__).parameters
         return tuple(
-            name for name, parameter in parameters.items() if name != "self" and parameter.kind not in variadic
+            name
+            for name, parameter in parameters.items()
+            if name != "self" and parameter.kind not in variadic
         )
 
     def get_config(self) -> dict:
@@ -199,7 +260,9 @@ class Serializable:
         names = self.config_names()
         missing = [name for name in names if not hasattr(self, name)]
         if missing:
-            raise AttributeError(f"{self.__class__.__name__}: constructor arguments without an attribute: {missing}")
+            raise AttributeError(
+                f"{self.__class__.__name__}: constructor arguments without an attribute: {missing}"
+            )
         return {name: getattr(self, name) for name in names}
 
     def persisted_names(self) -> tuple[str, ...]:
@@ -208,11 +271,18 @@ class Serializable:
 
     def get_state(self) -> dict:
         """Persisted attributes as {name: value}; a Serializable member contributes its own get_state()."""
-        return read_members(self, self.persisted_names(), lambda member: member.get_state())
+        return read_members(
+            self, self.persisted_names(), lambda member: member.get_state()
+        )
 
     def set_state(self, state: dict) -> None:
         """Restore from get_state() output, which must hold exactly persisted_names()."""
-        write_members(self, self.persisted_names(), state, lambda member, value: member.set_state(value))
+        write_members(
+            self,
+            self.persisted_names(),
+            state,
+            lambda member, value: member.set_state(value),
+        )
 
     def serialize(self, path: Optional[str | os.PathLike] = None) -> dict:
         """
@@ -239,11 +309,17 @@ class Serializable:
         an injected object.
         """
         instance = cls(**config)
-        try:
-            instance.set_state(state)
-        except (ValueError, NotImplementedError) as error:
-            warnings.warn(f"{cls.__name__}: could not restore state -- {error}")
+        instance.restore_state(state)
         return instance
+
+    def restore_state(self, state: dict) -> None:
+        """set_state for deserialize: loads every name that matches and warns about the rest."""
+        try:
+            self.set_state(match_members(self, state, self.__class__.__name__))
+        except (ValueError, NotImplementedError) as error:
+            warnings.warn(
+                f"{self.__class__.__name__}: state not fully restored, the rest keeps its new initialization -- {error}"
+            )
 
     @classmethod
     def deserialize(cls, source: dict | str | os.PathLike) -> Serializable:
@@ -254,10 +330,16 @@ class Serializable:
         serialized_dict = read_serialized(source)
         target = cls.lookup(serialized_dict["type"])
         accepted = target.config_names()
-        config = {key: value for key, value in serialized_dict["config"].items() if key in accepted}
+        config = {
+            key: value
+            for key, value in serialized_dict["config"].items()
+            if key in accepted
+        }
         dropped = set(serialized_dict["config"]) - set(config)
         if dropped:
-            warnings.warn(f"{serialized_dict['type']}: dropping saved config keys: {sorted(dropped)}")
+            warnings.warn(
+                f"{serialized_dict['type']}: dropping saved config keys: {sorted(dropped)}"
+            )
         return target.rebuild(config, serialized_dict["state"])
 
 
@@ -267,7 +349,7 @@ class BasalEstimator(Serializable, ABC):
     How an object operates. Foundational base for layers and models.
 
     Trainable members are named in parameter_names. Each is an array, a scalar or another BasalEstimator.
-    Every parameter `name` has a gradient attribute `gradient_<name>` that backward() sets; a sublayer reports its
+    Every parameter `name` has a gradient attribute `gradient_<name>` that backward() adds to; a sublayer reports its
     own. zero_gradients() creates those attributes, so a subclass calls it at the end of __init__.
 
     A weight update is `member -= gradient`, which is the same statement for an array and for a sublayer:
@@ -275,6 +357,7 @@ class BasalEstimator(Serializable, ABC):
 
     *** KEY *** parameters are part of the state. Persisted attributes that are not trained go in state_names.
     """
+
     adaptive: bool = True
     preserves_shape: bool = False
     consumes_mask: bool = False
@@ -302,7 +385,11 @@ class BasalEstimator(Serializable, ABC):
                 members = value
             else:
                 members = (value,)
-            found.extend(member for member in members if isinstance(member, BasalEstimator) and member is not self)
+            found.extend(
+                member
+                for member in members
+                if isinstance(member, BasalEstimator) and member is not self
+            )
         return found
 
     def train(self, mode: bool = True) -> BasalEstimator:
@@ -384,30 +471,22 @@ class BasalEstimator(Serializable, ABC):
             setattr(self, name, None)
         for sublayer in self.sublayers():
             sublayer.purge()
-            sublayer.zero_gradients()
-        self.zero_gradients()
 
     def get_weights(self) -> dict:
         """Trainable members as {name: value}. A sublayer's value is its own get_weights() dict."""
-        return read_members(self, self.parameter_names, lambda member: member.get_weights())
+        return read_members(
+            self, self.parameter_names, lambda member: member.get_weights()
+        )
 
     def set_weights(self, weights: dict) -> None:
         """Restore trainable members from get_weights() output, which must hold exactly parameter_names."""
-        write_members(self, self.parameter_names, weights, lambda member, value: member.set_weights(value))
+        write_members(
+            self,
+            self.parameter_names,
+            weights,
+            lambda member, value: member.set_weights(value),
+        )
 
-    # TODO: temporarily comment this out while we're working
-    # def accumulate_gradient(self, name: str, value: NDArray) -> None:
-    #     """
-    #     Add the incoming `value` into `gradient_<name>`
-    #     if the attribute is None now, we set to the incoming value
-    #     """
-    #
-    #     target_vari = getattr(self, f"gradient_{name}")
-    #     if target_vari is not None:
-    #         setattr(self, f"gradient_{name}", target_vari + value)
-    #     else:
-    #         setattr(self, f"gradient_{name}", value)
-    
     def get_gradients(self) -> dict:
         """
         Gradients to apply in update_weights, keyed `gradient_<name>`. A sublayer's value is its own
@@ -424,7 +503,8 @@ class BasalEstimator(Serializable, ABC):
 
     def update_weights(self, **gradients) -> None:
         """
-        Subtract each gradient from its parameter. A missing or None gradient leaves the parameter alone.
+        Subtract each gradient from its parameter, then reset the stored gradient to zeros. A missing or None gradient
+        leaves both alone.
         Override for update rules that are not a subtraction.
 
         Parameters
@@ -434,7 +514,9 @@ class BasalEstimator(Serializable, ABC):
         expected = {f"gradient_{name}" for name in self.parameter_names}
         unexpected = set(gradients) - expected
         if unexpected:
-            raise ValueError(f"{self.__class__.__name__} has no gradients named {sorted(unexpected)}")
+            raise ValueError(
+                f"{self.__class__.__name__} has no gradients named {sorted(unexpected)}"
+            )
         for name in self.parameter_names:
             gradient = gradients.get(f"gradient_{name}")
             if gradient is None:
@@ -443,13 +525,17 @@ class BasalEstimator(Serializable, ABC):
             # ====---- actual direct operation ----====
             member -= gradient
             setattr(self, name, member)
+            if not isinstance(member, BasalEstimator):
+                setattr(self, f"gradient_{name}", np.zeros_like(member))
         # after the updates, purge our cached values
         self.purge()
 
     def __isub__(self, gradients: dict) -> BasalEstimator:
         """`sublayer -= gradients` applies a get_gradients() dict through update_weights()."""
         if not isinstance(gradients, dict):
-            raise TypeError(f"can only subtract a gradient dict from {self.__class__.__name__}")
+            raise TypeError(
+                f"can only subtract a gradient dict from {self.__class__.__name__}"
+            )
         self.update_weights(**gradients)
         return self
 
@@ -460,10 +546,13 @@ class BasalEstimator(Serializable, ABC):
             if isinstance(member, BasalEstimator):
                 member.zero_gradients()
             else:
-                setattr(self,
-                        f"gradient_{name}",
-                        None if ((member is None) or isinstance(member, (dict, list, tuple)))
-                        else np.zeros_like(member))
+                setattr(
+                    self,
+                    f"gradient_{name}",
+                    None
+                    if ((member is None) or isinstance(member, (dict, list, tuple)))
+                    else np.zeros_like(member),
+                )
 
     @property
     def num_parameters(self) -> int:

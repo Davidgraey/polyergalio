@@ -1,9 +1,32 @@
 # up-import our layers
+from polyergalio.models.layers.attention import (
+    CausalBlock,
+    CrossAttention,
+    CrossDecoderAttention,
+    FDADecoder,
+    FDAEncoder,
+    FDMADecoder,
+    FDMAEncoder,
+    LatentAttention,
+    LatentDecoderAttention,
+    LinearAttention,
+    LinearDecoderAttention,
+    MultiScaleWindowAttention,
+    MultiScaleWindowDecoderAttention,
+    MultiTokenPrediction,
+    SpectreAttention,
+    SpectreDecoderAttention,
+    SpectreLatentAttention,
+    SpectreLatentDecoderAttention,
+    SpectrePooledAttention,
+    WindowedLatentAttention,
+    WindowedLatentDecoderAttention,
+)
 from polyergalio.models.layers.autoencoder_layers import (
-    AffineCouplingLayer,
-    GMVAELayer,
-    NVPVAELayer,
-    VAELayer,
+    AffineCouplingBlock,
+    GMVAEBlock,
+    NVPVAEBlock,
+    VAEBlock,
 )
 from polyergalio.models.layers.basic_layers import (
     AdaptiveLayerNorm,
@@ -20,46 +43,45 @@ from polyergalio.models.layers.clustering_layers import (
     GPLSOMLayer,
     PLSOMLayer,
 )
+from polyergalio.models.layers.embedding import (
+    PositionalLayer,
+    RopeEmbedding,
+    SinusoidEmbedding,
+    TextEmbedding,
+    TimestepEmbedding,
+)
 from polyergalio.models.layers.fft_layers import (
     FourierAttention,
     FourierLayer,
     FrequencyFFT,
     InverseFourierLayer,
 )
-
-from polyergalio.models.layers.latent_attention import (
-    LatentAttention,
-    LatentDecoderAttention,
-)
-from polyergalio.models.layers.mixture_layers import (
+from polyergalio.models.layers.mixture.mixture_configs import ExpertConfig, VotingConfig
+from polyergalio.models.layers.mixture.mixture_layers import (
+    Expert,
+    MOEBlock,
     PoolingLayer,
-    MixtureOfExperts,
-    SimpleMixtureOfExperts,
-    VotingBase,
-    VotingGate,
-    VotingWeight,
-    VotingWeightBalanced,
+    VotingLayer,
 )
-from polyergalio.models.layers.noise_layers import AdaptiveNoiseSampler
+from polyergalio.models.layers.noise.noise_layers import (
+    GaussianNoiseLayer,
+    SpatiallyAdaptiveNoiseSampler,
+    VariationalNoiseLayer,
+)
 from polyergalio.models.layers.operator_layers import (
-    LatentStack,
-    LatentExpand,
-    LatentSum,
-    LatentProduct,
+    BroadcastOperator,
+    FlattenLayer,
     LatentDifference,
+    LatentExpand,
+    LatentProduct,
+    LatentStack,
+    LatentSum,
     MaskGather,
     PatchTokenizer,
     ShiftRight,
     SplitLayer,
-    BroadcastOperator,
+)
 
-)
-from polyergalio.models.layers.spectre_layers import (
-    SpectreAttention,
-    SpectreDecoderAttention,
-    SpectrePooledAttention
-)
-from polyergalio.models.layers.wavelet_layers import WaveletRefinementModule
 # from polyergalio.models.layers.diffusion_layers import (
 #     ConditionEmbedding,
 #     SpectreDenoiser,

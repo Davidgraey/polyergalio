@@ -2,13 +2,13 @@
 Partially Optimized activation functions and their derivatives
 - Reduced temporary assignments to keep memory pressure low
 - Makes use of np.errorstate where possible
-- uses np.{operation_name} when it's helpful - np.divide, np.exp, np.log - as these are very slightly quicker
+- uses np.{operation_name} when it's helpful - np.divide, np.exp, np.log - as these are often very slightly quicker
 
 """
+from typing import Optional
+
 import numpy as np
 from numpy.typing import NDArray
-
-from polyergalio.models.constants import MASKED_LOGIT
 
 activation_dictionary = {}
 activation = lambda f: activation_dictionary.setdefault(f.__name__, f)
@@ -36,7 +36,9 @@ def sigmoid(x_array: NDArray) -> NDArray:
 @activation
 def swish(x: NDArray):
     """
-    f(x) = x * σ(x) = x / (1 + exp(-x)), fused into one buffer and four passes.
+    x * sigmoid(x) = x / (1 + exp(-x)), fused into one buffer and four passes.
+
+    indexing negatives for quicker calculation over the array
     """
     t = np.negative(x)
     with np.errstate(over="ignore"):
@@ -64,51 +66,81 @@ def elu(x: NDArray, alpha: float = 1.0) -> NDArray:
     return out
 
 
-@activation
-def softmax(x_array: NDArray) -> NDArray:
+def normalize_exponentials(
+        x_array: NDArray,
+        mask: Optional[NDArray],
+        temperature: Optional[float | NDArray],
+        null_class: bool,
+) -> NDArray:
     """
-    N-dimensional vector with values that sum to one - probabilistic multiclass
+    exp(x) over its row sum, shared by softmax and softmax_one
+
     Parameters
     ----------
-    x_array : incoming values in numpy array
-
-    Returns
-    -------
-    evaluation (single val for input_sample (row) of x)
+    x_array, mask, temperature : see softmax
+    null_class : add 1, the exponential of a class fixed at logit 0, to each row sum (for softmax_one)
     """
-    out = x_array - x_array.max(axis=-1, keepdims=True)
+    scores = x_array
+    if temperature is not None:
+        # cast to the scores' dtype, a float64 temperature would promote float32 input
+        scores = scores / np.asarray(temperature, dtype=x_array.dtype)[..., None]
+    if mask is not None:
+        mask = np.asarray(mask, dtype=bool)
+        scores = np.where(mask, scores, np.finfo(x_array.dtype).min)
+
+    peak = scores.max(axis=-1, keepdims=True)
+    if null_class:
+        np.maximum(peak, 0, out=peak)
+    out = np.subtract(scores, peak, out=None if scores is x_array else scores)
     np.exp(out, out=out)
-    out /= out.sum(axis=-1, keepdims=True)
+    if mask is not None:
+        out *= mask
+
+    total = out.sum(axis=-1, keepdims=True)
+    if null_class:
+        total += np.exp(-peak)
+    elif mask is not None:
+        total[total == 0] = 1.0
+    out /= total
     return out
 
 
-def masked_softmax(
-        logits: NDArray, token_mask: NDArray, temperature: float | NDArray = 1.0
+@activation
+def softmax(
+        x_array: NDArray, mask: Optional[NDArray] = None, temperature: Optional[float | NDArray] = None
 ) -> NDArray:
     """
-    Softmax over each row's valid options only.
+    exp(x_i) / sum_j exp(x_j) over the last axis - probabilistic multiclass
 
     Parameters
     ----------
-    logits : (batch, options)
-    token_mask : (batch, options), 1 for a real option
-    temperature : scalar, or (batch,) per-row
+    x_array : (..., classes) logits
+    mask : broadcasts to x_array, 1 for a real class and 0 for padding; every class is real if None
+    temperature : divides the logits; scalar, or one per row (...,)
 
     Returns
     -------
-    (batch, options) probabilities, exactly 0 on padded slots, in logits.dtype
+    (..., classes) probabilities summing to one, exactly 0 where masked; all 0 for a row with no real class
     """
-    # Casting temperature to the logits dtype matters: np.reshape(1.0, (-1, 1)) is a float64 *array*, so
-    # float32 logits / it silently promoted the whole (batch, options) pipeline to float64.
-    temperature = np.asarray(temperature, dtype=logits.dtype).reshape(-1, 1)
+    return normalize_exponentials(x_array, mask, temperature, null_class=False)
 
-    scaled = logits / temperature
-    np.putmask(scaled, token_mask == 0, MASKED_LOGIT)
-    scaled -= scaled.max(axis=-1, keepdims=True)
-    np.exp(scaled, out=scaled)
-    scaled *= token_mask
-    scaled /= scaled.sum(axis=-1, keepdims=True)
-    return scaled
+
+@activation
+def softmax_one(
+        x_array: NDArray, mask: Optional[NDArray] = None, temperature: Optional[float | NDArray] = None
+) -> NDArray:
+    """
+    softmax1: exp(x_i) / (1 + sum_j exp(x_j)) over the last axis, a softmax with an extra class fixed at logit 0
+
+    Parameters
+    ----------
+    x_array, mask, temperature : see softmax
+
+    Returns
+    -------
+    (..., classes) values summing to less than one; the remainder is the weight on "none of these"
+    """
+    return normalize_exponentials(x_array, mask, temperature, null_class=True)
 
 
 @activation
@@ -167,6 +199,7 @@ DERIVATIVE_INPUTS = {
     "sigmoid": ("output",),
     "tanh": ("output",),
     "softmax": ("output",),
+    "softmax_one": ("output",),
     "relu": ("z",),
     "relu_leaky": ("z",),
     "swish": ("z",),
@@ -238,12 +271,21 @@ def linear_derivative(gradient: NDArray, x: NDArray, upstream: NDArray) -> NDArr
 
 @derivative
 def softmax_derivative(gradient: NDArray, x: NDArray, upstream: NDArray) -> NDArray:
-    """Over the last axis, so it holds for any batch shape."""
+    """
+    Over the last axis, so it holds for any batch shape. Masked classes have a zero output and so a zero gradient;
+    with a temperature, this is the gradient with respect to the scaled logits.
+    """
     # einsum does the row-wise dot without temporary
     dot = np.einsum("...i,...i->...", upstream, gradient)[..., None]
     out = upstream - dot
     out *= gradient
     return out
+
+
+@derivative
+def softmax_one_derivative(gradient: NDArray, x: NDArray, upstream: NDArray) -> NDArray:
+    """Same form as softmax: the extra class has a constant logit, so it only enters through the output."""
+    return softmax_derivative(gradient, x, upstream)
 
 
 @derivative

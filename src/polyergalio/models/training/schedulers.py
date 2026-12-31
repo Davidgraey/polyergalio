@@ -4,12 +4,15 @@ Step schedules that move a value, or a whole array of features, from a start to 
 import numpy as np
 from numpy.typing import NDArray
 
+from polyergalio.models.training.training_constants import ScheduleCurve
+from polyergalio.models.validation import check_range
+
 
 class Scheduler:
     def __init__(
         self,
         total_steps: int,
-        parameters: dict[str, tuple[str, float, float]],
+        parameters: dict[str, tuple[ScheduleCurve | str, float, float]],
     ):
         """
         Moves each named parameter from its start to its end over total_steps along its own curve. An end below the
@@ -21,11 +24,9 @@ class Scheduler:
         parameters : name - (curve, start, end), curve "sigmoid" or "linear", e.g.
             {"learning_rate": ("sigmoid", 1e-3, 1e-6), "noise": ("linear", 0.1, 0.5)}
         """
-        assert total_steps >= 2, f"total_steps must be at least 2, got {total_steps}"
-        for name, (curve, _, _) in parameters.items():
-            assert curve in ("sigmoid", "linear"), f"{name} curve must be 'sigmoid' or 'linear', got {curve}"
+        check_range("total_steps", total_steps, 2)
         self.total_steps: int = total_steps
-        self.parameters = dict(parameters)
+        self.parameters = {name: (ScheduleCurve(curve), start, end) for name, (curve, start, end) in parameters.items()}
         self.current_step: int = 0
         self.current: dict[str, float] = {name: start for name, (_, start, _) in self.parameters.items()}
 
@@ -36,9 +37,12 @@ class Scheduler:
     def step(self, current_step: int) -> None:
         """Move every parameter to the given step along its curve; values are read from `current`."""
         self.current_step = max(self.current_step, current_step)
+        transitions = {
+            ScheduleCurve.SIGMOID: self.sigmoid_transition,
+            ScheduleCurve.LINEAR: self.linear_transition,
+        }
         for name, (curve, start, end) in self.parameters.items():
-            transition = self.sigmoid_transition if curve == "sigmoid" else self.linear_transition
-            self.current[name] = float(transition(start, end, current_step))
+            self.current[name] = float(transitions[curve](start, end, current_step))
 
     def get_curves(self) -> dict[str, float]:
         return dict(self.current)

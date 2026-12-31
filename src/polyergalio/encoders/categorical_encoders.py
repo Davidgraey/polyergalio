@@ -9,7 +9,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from polyergalio.encoders.encoders import Processor
+from polyergalio.encoders.encoder_types import Processor
+from polyergalio.validation import check_fitted
 
 
 class CategoricalProcessor(Processor):
@@ -131,8 +132,7 @@ class CategoricalProcessor(Processor):
         -------
         returns a dict of {"variable_name": [encoded_values]}
         """
-        if self.fitted is False:
-            raise ValueError("Not yet fitted")
+        check_fitted(self)
 
         # modified - assuming Series is passed in & removing the array overheads
         results = []
@@ -174,8 +174,7 @@ class CategoricalProcessor(Processor):
         -------
         vector of reverse-transformed values
         """
-        if self.fitted is False:
-            raise ValueError("Not yet fitted")
+        check_fitted(self)
 
         # flip self.categorical_mapping
         # modified - assuming Series is passed in & removing the array overheads
