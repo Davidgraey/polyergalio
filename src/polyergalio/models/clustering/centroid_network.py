@@ -10,6 +10,7 @@ from polyergalio.models.clustering import log
 from polyergalio.models.clustering.cluster_metrics import silhouette_score
 from polyergalio.models.constants import EPSILON
 from polyergalio.visuals.cluster_visuals import plot_clusters
+from polyergalio.validation import check_fitted
 
 
 class CentroidNeuralNetwork(FittedModel):
@@ -386,7 +387,7 @@ class CentroidNeuralNetwork(FittedModel):
 
         Parameters
         ----------
-        x_data : input samples, same feature input_dimension as the data used to fit
+        x_data : input samples, same feature dimension as the data used to fit
 
         num_centroids : how many of the fitted centroids to classify against.
             Defaults to every centroid currently held
@@ -397,8 +398,7 @@ class CentroidNeuralNetwork(FittedModel):
         NDArray
             integer cluster label per sample, nearest centroid by distance
         """
-        if not self.fitted:
-            raise RuntimeError("Model is not fitted yet. Call fit() first.")
+        check_fitted(self)
 
         xs = x_data if self.skip_standardize else self.standardize(x_data)
         if num_centroids is None:
@@ -441,8 +441,7 @@ class CentroidNeuralNetwork(FittedModel):
             centroids: array - positions of centroids
             labels: array - the predicted cluster membersion (batch, idx)
         """
-        if not self.fitted:
-            raise RuntimeError("Model is not fitted yet. Call fit() first.")
+        check_fitted(self)
 
         history: list[dict] = []
         for num_centroids in sorted(self._centroid_tracker):
@@ -461,8 +460,7 @@ class CentroidNeuralNetwork(FittedModel):
         """
         Get the optimal number of clusters based on the metrics collected during fitting.
         """
-        if not self.fitted:
-            raise RuntimeError("Model is not fitted yet. Call fit() first.")
+        check_fitted(self)
         if not self._scored:
             raise RuntimeError(
                 "No cluster-count scoring was collected (fit ran with fast_forward=True), "

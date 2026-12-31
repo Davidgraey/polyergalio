@@ -22,6 +22,7 @@ Memory is Python allocated while the block ran, as seen by tracemalloc, which co
 Use `with Profiler() as profiler:` to keep tracing on across several measurements, so arrays freed inside a block that
 were allocated before it are still counted.
 """
+
 from __future__ import annotations
 
 import time
@@ -67,6 +68,7 @@ class Measurement:
     min_peak, max_peak : smallest and largest single-call peak
     samples : rows processed, summed over calls; the zeroth-axis size of the call's data argument, when known
     """
+
     label: str
     calls: int = 0
     total_time: float = 0.0
@@ -96,7 +98,9 @@ class Measurement:
         """Seconds per row, total_time over samples; 0 when no call reported a sample count."""
         return self.total_time / self.samples if self.samples else 0.0
 
-    def add(self, elapsed: float, self_elapsed: float, net: int, peak: int, samples: int = 0) -> None:
+    def add(
+        self, elapsed: float, self_elapsed: float, net: int, peak: int, samples: int = 0
+    ) -> None:
         """Fold one call into the totals."""
         if self.calls == 0:
             self.min_peak = peak
@@ -115,11 +119,14 @@ class Measurement:
 @dataclass
 class Frame:
     """Open measurement on the stack: what its nested measurements have used so far."""
+
     peak: int = 0
     child_time: float = 0.0
 
 
-def named_estimators(model: Any, path: Optional[str] = None, depth: Optional[int] = None) -> list[tuple[str, Any]]:
+def named_estimators(
+    model: Any, path: Optional[str] = None, depth: Optional[int] = None
+) -> list[tuple[str, Any]]:
     """
     Every estimator reachable from a model, with a label built from the path to it.
 
@@ -229,13 +236,23 @@ class Profiler:
                 parent.peak = max(parent.peak, frame.peak)
 
             self.measurements.setdefault(label, Measurement(label)).add(
-                elapsed, elapsed - frame.child_time, end_bytes - start_bytes, frame.peak - start_bytes,
+                elapsed,
+                elapsed - frame.child_time,
+                end_bytes - start_bytes,
+                frame.peak - start_bytes,
                 samples or 0,
             )
             if temporary:
                 tracemalloc.stop()
 
-    def call(self, func: Callable, *args, label: Optional[str] = None, num_loops: int = 1, **kwargs) -> Any:
+    def call(
+        self,
+        func: Callable,
+        *args,
+        label: Optional[str] = None,
+        num_loops: int = 1,
+        **kwargs,
+    ) -> Any:
         """
         Run func(*args, **kwargs) under measurement, num_loops times, and return the last result.
 
@@ -249,7 +266,13 @@ class Profiler:
         """
         return self.wrap(func, label=label, num_loops=num_loops)(*args, **kwargs)
 
-    def wrap(self, func: Optional[Callable] = None, *, label: Optional[str] = None, num_loops: int = 1) -> Callable:
+    def wrap(
+        self,
+        func: Optional[Callable] = None,
+        *,
+        label: Optional[str] = None,
+        num_loops: int = 1,
+    ) -> Callable:
         """
         Return func measured on every call. Works as a decorator, `@profiler.wrap` or `@profiler.wrap(label="x")`.
 
@@ -333,6 +356,7 @@ class Profiler:
         depth : 1 profiles the nodes; None also profiles every sublayer inside them
         forward_kwargs : passed to forward, e.g. mask
         """
+
         def step() -> None:
             output = network.forward(x_data, **forward_kwargs)
             network.backward(np.ones_like(output) if gradient is None else gradient)
@@ -369,13 +393,16 @@ class Profiler:
                     "calls": max(entry.calls for entry in phases.values()),
                     "forward_ms": forward.mean_time * 1e3 if forward else 0.0,
                     "backward_ms": backward.mean_time * 1e3 if backward else 0.0,
-                    "step_us_sample": MICROSECOND * (
+                    "step_us_sample": MICROSECOND
+                    * (
                         (forward.time_per_sample if forward else 0.0)
                         + (backward.time_per_sample if backward else 0.0)
                     ),
                     "kept_mb": forward.mean_net_bytes / MEGABYTE if forward else 0.0,
                     "forward_peak_mb": forward.mean_peak / MEGABYTE if forward else 0.0,
-                    "backward_peak_mb": backward.mean_peak / MEGABYTE if backward else 0.0,
+                    "backward_peak_mb": backward.mean_peak / MEGABYTE
+                    if backward
+                    else 0.0,
                 }
             )
         for row in rows:
@@ -392,7 +419,7 @@ class Profiler:
         width = max((len(row["node"]) for row in rows), default=4)
         header = (
             f"{'node':{width}s} {'calls':>6s} {'fwd ms':>9s} {'bwd ms':>9s} {'step ms':>9s} {'us/sample':>10s} "
-            f"{'share %':>8s} {'num_kept MB':>8s} {'fwd MB':>8s} {'bwd MB':>8s}"
+            f"{'share %':>8s} {'kept MB':>8s} {'fwd MB':>8s} {'bwd MB':>8s}"
         )
         lines = [header, "-" * len(header)]
         for row in rows:
@@ -406,8 +433,13 @@ class Profiler:
     def rows(self) -> list[dict]:
         """Every measurement as a flat dict, ready for a DataFrame; times in seconds, memory in bytes."""
         return [
-            {**asdict(entry), "mean_time": entry.mean_time, "mean_net_bytes": entry.mean_net_bytes,
-             "mean_peak": entry.mean_peak, "time_per_sample": entry.time_per_sample}
+            {
+                **asdict(entry),
+                "mean_time": entry.mean_time,
+                "mean_net_bytes": entry.mean_net_bytes,
+                "mean_peak": entry.mean_peak,
+                "time_per_sample": entry.time_per_sample,
+            }
             for entry in self.measurements.values()
         ]
 
@@ -421,7 +453,11 @@ class Profiler:
             mean_peak, max_peak
         top : only the first this many rows; None shows all
         """
-        entries = sorted(self.measurements.values(), key=lambda entry: getattr(entry, sort_by), reverse=True)
+        entries = sorted(
+            self.measurements.values(),
+            key=lambda entry: getattr(entry, sort_by),
+            reverse=True,
+        )
         total_self = sum(entry.self_time for entry in self.measurements.values()) or 1.0
         if top is not None:
             entries = entries[:top]
@@ -449,7 +485,9 @@ if __name__ == "__main__":
 
     from polyergalio.models.layers.basic_layers import FullyConnectedLayer
 
-    layer = FullyConnectedLayer(input_dimension=64, output_dimension=256, activation_type="swish")
+    layer = FullyConnectedLayer(
+        input_dimension=64, output_dimension=256, activation_type="swish"
+    )
     inputs = np.random.default_rng(0).normal(size=(2048, 64))
 
     profiler = Profiler()
@@ -465,7 +503,17 @@ if __name__ == "__main__":
     from polyergalio.models.network import Network
 
     network = Network(input_shape=(32, 64), name="net")
-    mixed = network.connect(SpectreAttention(32, 64, num_heads=4, use_wrm=False), network.input, name="mixer")
+    mixed = network.connect(
+        SpectreAttention(32, 64, num_heads=4, use_wrm=False),
+        network.input,
+        name="mixer",
+    )
     pooled = network.connect(PoolingLayer(), mixed, name="pooled")
-    network.output = network.connect(FullyConnectedLayer(64, 8, "linear"), pooled, name="head")
-    print(Profiler().profile_network(network, inputs.reshape(-1, 32, 64)[:16], num_loops=5))
+    network.output = network.connect(
+        FullyConnectedLayer(64, 8, "linear"), pooled, name="head"
+    )
+    print(
+        Profiler().profile_network(
+            network, inputs.reshape(-1, 32, 64)[:16], num_loops=5
+        )
+    )

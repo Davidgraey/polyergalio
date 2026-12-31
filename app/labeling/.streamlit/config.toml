@@ -1,6 +1,9 @@
+[client]
+toolbarMode = "viewer"
+
 [theme]
 base = "light"
-primaryColor = "#d9573a"
+primaryColor = "#b83f24"
 backgroundColor = "#ffffff"
 secondaryBackgroundColor = "#e8f5f5"
 textColor = "#272736"
@@ -14,8 +17,9 @@ baseRadius = "6px"
 font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"
 headingFont = "Oswald:https://fonts.googleapis.com/css2?family=Oswald:wght@500;600&display=swap"
 codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+grayTextColor = "#4a4c5a"
 greenColor = "#2f9e44"
-orangeColor = "#d9573a"
+orangeColor = "#b83f24"
 chartCategoricalColors = ["#d9573a", "#272736", "#5cbf6a", "#7a7a90"]
 
 [theme.sidebar]

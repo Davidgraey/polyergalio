@@ -51,7 +51,7 @@ def relative_weights(x: NDArray, y: NDArray, logistic: bool = True) -> dict:
     d = ss.zscore(x)
 
     # q is already transposed in linalg.svd --
-    #  U, s, Vh = svd(A, lapack_driver='gesvd')
+    #  U, s, Vh = svd(A)
     p, _delta, q = np.linalg.svd(d, full_matrices=False)
 
     z = p @ q
@@ -68,7 +68,7 @@ def relative_weights(x: NDArray, y: NDArray, logistic: bool = True) -> dict:
             iterations=25,
             add_constant=True,
         )
-        logits = logit_model.forward(x, has_bias_present=False)
+        logits = logit_model.forward(logit_model.standardize(x), has_bias_present=False)
         predict = logit_model.predict(x)
 
         # Regress the predicted log‐odds on Z to get bZ (OLS or standard linear regression in papers)
@@ -93,7 +93,7 @@ def relative_weights(x: NDArray, y: NDArray, logistic: bool = True) -> dict:
             iterations=25,
             add_constant=True,
         )
-        logits = logit_model.forward(x, has_bias_present=False)
+        logits = logit_model.forward(logit_model.standardize(x), has_bias_present=False)
         predict = logit_model.predict(x)
 
         # Regress the predicted log‐odds on Z to get bZ (OLS or standard linear regression in papers)
@@ -118,7 +118,7 @@ def relative_weights(x: NDArray, y: NDArray, logistic: bool = True) -> dict:
             iterations=25,
             add_constant=True,
         )
-        logits = logit_model.forward(x, has_bias_present=False)
+        logits = logit_model.forward(logit_model.standardize(x), has_bias_present=False)
         predict = logit_model.predict(x)
 
         # Regress the predicted log‐odds on Z to get bZ (OLS or standard linear regression in papers)
@@ -144,22 +144,28 @@ def relative_weights(x: NDArray, y: NDArray, logistic: bool = True) -> dict:
             iterations=100,
             add_constant=True,
         )
-        predict = grad_model.predict(x)
+        predict = grad_model.predict(z_std)
         unstd_beta = grad_model.weights[1:]
+
+    if task == ClassificationTask.MULTINOMIAL:
+        unstd_beta = unstd_beta - np.mean(unstd_beta, axis=1, keepdims=True)
+        logits = logits - np.mean(logits, axis=1, keepdims=True)
 
     log.info(f"Link y^ to y: {grad_model.weights}")
 
-    r2 = np.abs(grad_model.r_square)
+    r2 = grad_model.r_square
+    if r2 < 0:
+        log.warning(f"fit is worse than predicting the mean, r2: {r2}")
     # r2_adj = grad_model.adjusted_r_square
     # residuals = grad_model.get_residuals()
     # Lambda_star = z_std.T @ d
 
     if logistic:
         # use the y_hat (logits -- not probability / sigmoid!)
-        std_logit = np.std(logits)
+        std_logit = np.std(logits, axis=0)
         # estimate standardized coefficients (betastar)
         # np.std(z_std, axis=0)  # should all be 1.0, so we can skip s_Z in the paper
-        beta = (unstd_beta * np.sqrt(r2 + EPSILON)) / (std_logit + EPSILON)
+        beta = (unstd_beta * np.sqrt(max(r2, 0.0) + EPSILON)) / (std_logit + EPSILON)
 
     else:
         # beta is just our raw coefficients since we are using linear model -
@@ -177,13 +183,7 @@ def relative_weights(x: NDArray, y: NDArray, logistic: bool = True) -> dict:
 
     # epsilon - our relative weight value
     # relative_w = lambda_star ** 2 @ beta ** 2
-    if relative_w.shape[-1] > 2:
-        _max = np.max(relative_w, axis=0)
-        _min = np.min(relative_w, axis=0)
-    else:
-        _max = np.max(relative_w)
-        _min = np.min(relative_w)
-    normalized_weights = (relative_w - _min) / (_max - _min + EPSILON)
+    normalized_weights = relative_w / (np.sum(relative_w, axis=0) + EPSILON)
     # logging.info(f'rwa completed')
 
     return {

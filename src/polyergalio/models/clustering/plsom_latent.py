@@ -28,6 +28,7 @@ from polyergalio.models.clustering.cluster_metrics import (
 from polyergalio.models.clustering.plsom_utils import free_energy
 from polyergalio.models.constants import EPSILON, GLOBAL_DTYPE
 from polyergalio.transforms.projections import pca
+from polyergalio.validation import check_fitted
 
 
 class SelfOrganizingLatentSpace(FittedModel):
@@ -35,9 +36,7 @@ class SelfOrganizingLatentSpace(FittedModel):
 
     SOLS - a latent-space self organizing map (Self Organizing Latent Space)
         with patameterless neighborhoods added (PLSOLS)
-    Adopting the SOM-OLP from Ubukata, Notsu, Honda (IJCNN 2026) https://arxiv.org/abs/2604.13622
-
-
+    Adopting the SOM-OLP naming convention from Ubukata, Notsu, Honda (IJCNN 2026) https://arxiv.org/abs/2604.13622
 
     Every sample {i} owns a continuous latent position v_i on a fixed 2D lattice R = {r_j}, scaled to [-1, 1].
     The objective, with temperature as the entropy weight lambda:
@@ -46,13 +45,13 @@ class SelfOrganizingLatentSpace(FittedModel):
 
     Block coordinate descent minimizes J with closed-form updates (J should never increase through these steps:
 
-        P is the soft-assignment / entropy regularized softmax (20)
+        P is the soft-assignment / entropy regularized softmax
         p_ij = softmax_j(-(||x_i - w_j||^2 + gamma ||v_i - r_j||^2) / temperature)
 
-        V is the weighted average of node coordinates (the latent position of x_i (21)
+        V is the weighted average of node coordinates (the latent position of x_i)
         V_i = sum_j p_ij r_j
 
-        W is the weighted centroid (neuron or node) of all assigned samples (23)
+        W is the weighted centroid (neuron / node) of all assigned samples
         W_j = sum_i p_ij x_i / sum_i p_ij
 
 
@@ -373,8 +372,7 @@ class SelfOrganizingLatentSpace(FittedModel):
         -------
         (N, 2) positions inside the lattice
         """
-        if not self.fitted:
-            raise RuntimeError("fit the model before transform")
+        check_fitted(self)
         _x = self.standardize(np.asarray(x_data, dtype=float))
         data_dist = pairwise_euclidian_distance(_x, self.weights) ** 2
 
@@ -427,8 +425,7 @@ class SelfOrganizingLatentSpace(FittedModel):
         x_data : (N, input_dim) raw samples
         n_clusters : ceiling on clusters
         """
-        if not self.fitted:
-            raise RuntimeError("fit the model before predict")
+        check_fitted(self)
         _x = self.standardize(np.asarray(x_data, dtype=float))
         alive = self.hit_map > 0 if self.filter_dead_neurons else np.ones(self.n_neurons, dtype=bool)
         prototypes = self.weights[alive]
