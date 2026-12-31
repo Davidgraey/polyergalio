@@ -7,63 +7,79 @@ turning left, going straight and turning right at random, so the next frame is a
 
 Perception trains first and is then frozen. Memory trains on Perception's latents and the ego action. Dreaming primes
 Memory with real frames, then feeds its own sampled latents back with the ego actions replayed, with no World involved.
+
+Figures
+    training : Memory's loss
+    horizon : position error by dreamed step, against simple forecasts and against dreaming with another car's actions
+    dreams : one episode, its prompt, and several dreams of how it goes on
+    latent : Perception's learned prior, with encoded frames
+    traversal : what each latent coordinate means, as the change in every frame feature when it moves
+    surprise : how unsure Memory is at each tick, which rises when a drifter switches direction
+
+dream_model_toy_example.py asks of the same model whether it has the properties a world model should.
 """
-from pathlib import Path
+from dataclasses import dataclass
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.figure import Figure
 from numpy.typing import NDArray
 
-from polyergalio.models.layers import NVPVAELayer
-from polyergalio.models.layers.basic_layers import RNG, FullyConnectedLayer
+from example_utilities import seed_layers, show_figures, smooth
+from polyergalio.generators import RandomDatasetGenerator
+from polyergalio.generators.generator_configs import WorldConfig
+from polyergalio.generators.generator_constants import VehicleAction, VehicleFeature
+from polyergalio.generators.toy_world import vehicle_positions, wrap_angle
+from polyergalio.models.configs import (
+    CausalBlockConfig,
+    MixtureDensityHeadConfig,
+    MultiTokenPredictionConfig,
+    SpectreDecoderAttentionConfig,
+)
+from polyergalio.models.layers import NVPVAEBlock
+from polyergalio.models.layers.basic_layers import FullyConnectedLayer
 from polyergalio.models.layers.model_heads.prediction_heads import MixtureDensityHead
-from polyergalio.models.layers.spectre_generator import SpectreCausalGenerator
+from polyergalio.models.layers.model_heads.causal_generator import CausalGeneratorBlock
 from polyergalio.models.model_loss import MixtureNLLLoss, MultiStepLossWrapper
 from polyergalio.models.network import Network
 from polyergalio.models.optimizers import Adam
+from polyergalio.visuals.figure_utils import shared_legend
 
 SEED = 0
-OUTPUT_PATH = Path(__file__).with_name("world_model_toy.png")
-LATENT_PATH = Path(__file__).with_name("world_model_latent.png")
 
 # ------------- run
-READOUT_EVERY = 200
+READOUT_EVERY = 500
 
-# ------------- simulation: ToyWorld
-NUM_VEHICLES = 3
-DATA_DIMENSION = 5 # (x, y, cos, sin, speed)
-ACTION_DIMENSION = 2
-EPISODE_LENGTH = 64
+# ------------- simulation: the "world" task, at the generator's own settings
+NUM_VEHICLES = WorldConfig.num_vehicles
+EPISODE_LENGTH = WorldConfig.episode_length
+DATA_DIMENSION = len(VehicleFeature)
+ACTION_DIMENSION = len(VehicleAction)
 NUM_TRAIN_EPISODES = 1000
 NUM_HELD_OUT_EPISODES = 500
-TIME_STEP = 0.15
-MAX_TURN = 0.66
-NPC_TURN = 0.33
-NPC_SWITCH_PROBABILITY = 0.25
-WALL_RADIUS = 0.8
 
-# ------------- vision: NVPVAELayer and its training
+# ------------- vision: NVPVAEBlock and its training
 INPUT_DIMENSION = NUM_VEHICLES * DATA_DIMENSION
-LATENT_DIMENSION = 12
+LATENT_DIMENSION = 16
 VISION_HIDDEN_DIMENSION = 128
 FLOW_HIDDEN_DIMENSION = 128
 NUM_COUPLINGS = 3
 ACTIVATION_TYPE = "swish"
 FLOW_ACTIVATION_TYPE = "tanh"
-VISION_TRAIN_STEPS = 8000
-VISION_LEARNING_RATE = 5e-4
+VISION_TRAIN_STEPS = 12000
+VISION_LEARNING_RATE = 2e-3
 VISION_BATCH_SIZE = 100
 
-# ------------- memory: SpectreCausalGenerator, MixtureDensityHead, MultiStepLossWrapper and their training
+# ------------- memory: CausalGeneratorBlock, MixtureDensityHead, MultiStepLossWrapper and their training
 SEQUENCE_LENGTH = 50
-HIDDEN_DIMENSION = 256
+HIDDEN_DIMENSION = 128
 NUM_HEADS = 8
 MEMORY_TOKENS = 5
 NUM_FUTURE_STEPS = 2
 MIXTURE_COMPONENTS = 3
 LOSS_DECAY = 0.66
 MEMORY_TRAIN_STEPS = 2000
-MEMORY_LEARNING_RATE = 5e-4
+MEMORY_LEARNING_RATE = 1e-3
 MEMORY_BATCH_SIZE = 10
 
 # ------------- memory: dreaming through generate
@@ -73,79 +89,13 @@ TEMPERATURE = 0.2
 NUM_DREAMS = 5
 
 
-def wrap_angle(angle: NDArray) -> NDArray:
-    """Wrap angles into [-pi, pi)."""
-    return (angle + np.pi) % (2 * np.pi) - np.pi
+def build_perception() -> NVPVAEBlock:
+    return NVPVAEBlock(INPUT_DIMENSION, LATENT_DIMENSION, hidden_dimension=VISION_HIDDEN_DIMENSION,
+                       flow_hidden_dimension=FLOW_HIDDEN_DIMENSION, num_couplings=NUM_COUPLINGS,
+                       activation_type=ACTIVATION_TYPE, flow_activation_type=FLOW_ACTIVATION_TYPE)
 
 
-class ToyWorld:
-    """
-    Vehicles on a square arena, vehicle 0 controlled and the rest drifting.
-
-    Parameters
-    ----------
-    rng : source of randomness for starts, the ego's wandering and the drifting vehicles' switches
-    """
-    def __init__(self, rng: np.random.Generator):
-        self.rng = rng
-
-    def steer_to_center(self, position: NDArray, heading: NDArray) -> tuple[NDArray, NDArray]:
-        """Heading error towards the arena centre and a mask of vehicles outside the wall radius."""
-        to_center = np.arctan2(-position[..., 1], -position[..., 0])
-        outside = np.hypot(position[..., 0], position[..., 1]) > WALL_RADIUS
-        return wrap_angle(to_center - heading), outside
-
-    def rollout(self, num_episodes: int, length: int) -> dict:
-        """
-        Parameters
-        ----------
-        num_episodes : number of independent episodes
-        length : ticks per episode
-
-        Returns
-        -------
-        dict with
-            frames : (episodes, length, vehicles * 5) per vehicle [x, y, cos heading, sin heading, speed], every
-                value inside [0, 1]
-            actions : (episodes, length, 2) the ego's [turn, accelerate] chosen at each tick
-        """
-        count, vehicles = num_episodes, NUM_VEHICLES
-        position = self.rng.uniform(-0.5, 0.5, size=(count, vehicles, 2))
-        heading = self.rng.uniform(-np.pi, np.pi, size=(count, vehicles))
-        speed = self.rng.uniform(0.4, 0.8, size=(count, vehicles))
-        mode = self.rng.integers(-1, 2, size=(count, vehicles))
-        wander = np.zeros((count, ACTION_DIMENSION))
-        frames, actions = [], []
-
-        for _ in range(length):
-            frames.append(np.concatenate(
-                [(position + 1) / 2, (np.cos(heading)[..., None] + 1) / 2, (np.sin(heading)[..., None] + 1) / 2,
-                 speed[..., None]], axis=-1
-            ).reshape(count, -1))
-
-            wander = 0.85 * wander + 0.5 * self.rng.normal(size=wander.shape)
-            steer, outside = self.steer_to_center(position, heading)
-            turn = np.where(outside[:, 0], np.clip(2.0 * steer[:, 0], -1, 1), np.clip(wander[:, 0], -1, 1))
-            accelerate = np.clip(wander[:, 1] + 2.0 * (0.6 - speed[:, 0]), -1, 1)
-            actions.append(np.stack([turn, accelerate], axis=-1))
-
-            switch = self.rng.random(size=(count, vehicles)) < NPC_SWITCH_PROBABILITY
-            mode = np.where(switch, self.rng.integers(-1, 2, size=mode.shape), mode)
-            heading_change = np.where(outside, np.clip(steer, -MAX_TURN, MAX_TURN), mode * NPC_TURN)
-            heading_change[:, 0] = turn * MAX_TURN
-            heading = heading + heading_change
-            speed[:, 0] = np.clip(speed[:, 0] + 0.1 * accelerate, 0.2, 1.0)
-            position = position + TIME_STEP * speed[..., None] * np.stack([np.cos(heading), np.sin(heading)], axis=-1)
-
-        return {"frames": np.stack(frames, axis=1), "actions": np.stack(actions, axis=1)}
-
-
-def vehicle_positions(frames: NDArray) -> NDArray:
-    """(..., vehicles, 2) arena x, y of every vehicle from (..., vehicles * 5) frames."""
-    return 2 * frames.reshape(*frames.shape[:-1], NUM_VEHICLES, DATA_DIMENSION)[..., :2] - 1
-
-
-def train_perception(perception: NVPVAELayer, frames: NDArray) -> None:
+def train_perception(perception: NVPVAEBlock, frames: NDArray) -> None:
     """Fit the NVPVAE on single frames with its optimal-variance reconstruction loss plus the flow prior's KL."""
     optimizer = Adam(VISION_LEARNING_RATE)
     order = np.random.default_rng(SEED)
@@ -164,7 +114,7 @@ def train_perception(perception: NVPVAELayer, frames: NDArray) -> None:
                   f"variance {perception.observation_variance:.5f}")
 
 
-def encode(perception: NVPVAELayer, frames: NDArray) -> NDArray:
+def encode(perception: NVPVAEBlock, frames: NDArray) -> NDArray:
     """(episodes, length, LATENT_DIMENSION) deterministic latents of every frame."""
     perception.eval()
     flat = frames.reshape(-1, frames.shape[-1])
@@ -172,7 +122,7 @@ def encode(perception: NVPVAELayer, frames: NDArray) -> NDArray:
     return latents.reshape(*frames.shape[:2], -1)
 
 
-def decode(perception: NVPVAELayer, latents: NDArray) -> NDArray:
+def decode(perception: NVPVAEBlock, latents: NDArray) -> NDArray:
     """Frames from latents of any leading shape."""
     flat = latents.reshape(-1, latents.shape[-1])
     frames = perception.decode(flat, perception.read_labels(None, len(flat), flat.dtype))
@@ -189,18 +139,33 @@ class PackedMixtureNLL(MixtureNLLLoss):
         return super().forward(*self.head.unpack(prediction), targets, mask)
 
 
-def build_memory() -> tuple[Network, SpectreCausalGenerator]:
-    """Embedding of [z_t, a_t] into a multi-step Spectre generator, which builds its own mixture density head."""
-    generator = SpectreCausalGenerator(SEQUENCE_LENGTH, HIDDEN_DIMENSION, LATENT_DIMENSION,
-                                       mixture_components=MIXTURE_COMPONENTS, num_heads=NUM_HEADS,
-                                       memory_tokens=MEMORY_TOKENS, num_future_steps=NUM_FUTURE_STEPS)
+def block_config() -> CausalBlockConfig:
+    """Settings of one Spectre decoder block, for the generator and for each of its prediction depths."""
+    attention = SpectreDecoderAttentionConfig(
+        sequence_length=SEQUENCE_LENGTH,
+        hidden_dimension=HIDDEN_DIMENSION,
+        num_heads=NUM_HEADS,
+        memory_tokens=MEMORY_TOKENS,
+    )
+    return CausalBlockConfig(attention_config=attention)
+
+
+def build_memory() -> tuple[Network, CausalGeneratorBlock]:
+    """Embedding of [z_t, a_t] into a multi-step causal generator over Spectre decoders, read by a mixture density head."""
+    generator = CausalGeneratorBlock(
+        block_configs=[block_config()],
+        head_config=MixtureDensityHeadConfig(
+            input_dim=HIDDEN_DIMENSION, latent_dim=LATENT_DIMENSION, components=MIXTURE_COMPONENTS
+        ),
+        depth_configs=[MultiTokenPredictionConfig(block_config=block_config())] * (NUM_FUTURE_STEPS - 1),
+    )
     embed = FullyConnectedLayer(LATENT_DIMENSION + ACTION_DIMENSION, HIDDEN_DIMENSION, "linear")
     net = Network([embed, generator], name="memory")
     print("constructed memory network: ", net)
     return net, generator
 
 
-def train_memory(network: Network, generator: SpectreCausalGenerator, latents: NDArray, actions: NDArray) -> list[float]:
+def train_memory(network: Network, generator: CausalGeneratorBlock, latents: NDArray, actions: NDArray) -> list[float]:
     """Fit the multi-step mixture density loss on random windows of the stored latents; returns the loss history."""
     loss = MultiStepLossWrapper(PackedMixtureNLL, NUM_FUTURE_STEPS, decay=LOSS_DECAY, loss_kwargs={"head": generator.head})
     optimizer = Adam(MEMORY_LEARNING_RATE)
@@ -224,7 +189,7 @@ def train_memory(network: Network, generator: SpectreCausalGenerator, latents: N
     return history
 
 
-def dream(network: Network, generator: SpectreCausalGenerator,
+def dream(network: Network, generator: CausalGeneratorBlock,
           prompt: NDArray, future_actions: NDArray, temperature: float, rng: np.random.Generator) -> dict:
     """
     Parameters
@@ -249,54 +214,79 @@ def dream(network: Network, generator: SpectreCausalGenerator,
     )
 
 
-def main():
-    RNG.bit_generator.state = np.random.default_rng(SEED).bit_generator.state
-    rng = np.random.default_rng(SEED)
-    world = ToyWorld(rng)
-    train = world.rollout(NUM_TRAIN_EPISODES, EPISODE_LENGTH)
-    held_out = world.rollout(NUM_HELD_OUT_EPISODES, EPISODE_LENGTH)
+# -------------    the trained world model    ---------------------------------
+@dataclass
+class WorldModel:
+    """
+    perception, network, generator : the trained parts; network is the action embedding into the generator
+    center, scale : standardization of the latents Memory works on
+    history : Memory's loss per step
+    """
+    perception: NVPVAEBlock
+    network: Network
+    generator: CausalGeneratorBlock
+    center: NDArray
+    scale: NDArray
+    history: list
 
-    perception = NVPVAELayer(INPUT_DIMENSION, LATENT_DIMENSION, hidden_dimension=VISION_HIDDEN_DIMENSION,
-                             flow_hidden_dimension=FLOW_HIDDEN_DIMENSION, num_couplings=NUM_COUPLINGS,
-                             activation_type=ACTIVATION_TYPE, flow_activation_type=FLOW_ACTIVATION_TYPE)
+    def see(self, frames: NDArray) -> NDArray:
+        """(episodes, length, LATENT_DIMENSION) standardized latents of real frames."""
+        return (encode(self.perception, frames) - self.center) / self.scale
+
+    def picture(self, latents: NDArray) -> NDArray:
+        """Frames from standardized latents."""
+        return decode(self.perception, latents * self.scale + self.center)
+
+    def imagine(self, frames: NDArray, actions: NDArray, temperature: float, rng: np.random.Generator) -> tuple[NDArray, float]:
+        """
+        Parameters
+        ----------
+        frames : (episodes, at least PROMPT_LENGTH, ...) real frames that start the dream
+        actions : (episodes, at least PROMPT_LENGTH + HORIZON - 1, ACTION_DIMENSION) ego actions, the prompt's included
+
+        Returns
+        -------
+        (episodes, HORIZON, ...) dreamed frames, and the largest gap between cached and training-time decoding
+        """
+        self.network.eval()
+        prompt = np.concatenate([self.see(frames[:, :PROMPT_LENGTH]), actions[:, :PROMPT_LENGTH]], axis=-1)
+        result = dream(self.network, self.generator, prompt, actions[:, PROMPT_LENGTH:PROMPT_LENGTH + HORIZON - 1], temperature, rng)
+        return self.picture(result["samples"]), result["cache_difference"]
+
+
+def train_world_model(frames: NDArray, actions: NDArray) -> WorldModel:
+    """Perception on single frames, then Memory on its latents."""
+    perception = build_perception()
     print("built perception: ", perception)
-    train_perception(perception, train["frames"])
-    perception.eval()
-    perception.plot_latent(x=train["frames"].reshape(-1, INPUT_DIMENSION)[:2000]).savefig(LATENT_PATH, dpi=140)
-
-    train_latents = encode(perception, train["frames"])
-    held_latents = encode(perception, held_out["frames"])
-    center, scale = train_latents.mean(axis=(0, 1)), train_latents.std(axis=(0, 1)) + 1e-6
-    train_latents, held_latents = (train_latents - center) / scale, (held_latents - center) / scale
-
-    held_reconstruction = decode(perception, held_latents * scale + center)
-    print(f"held-out position error through perception alone: "
-          f"{np.abs(vehicle_positions(held_reconstruction) - vehicle_positions(held_out['frames'])).mean():.4f}")
+    train_perception(perception, frames)
+    latents = encode(perception, frames)
+    center, scale = latents.mean(axis=(0, 1)), latents.std(axis=(0, 1)) + 1e-6
 
     network, generator = build_memory()
     print(generator, f"\n{network.num_parameters} memory parameters\n")
-    history = train_memory(network, generator, train_latents, train["actions"])
-
+    history = train_memory(network, generator, (latents - center) / scale, actions)
     network.eval()
+    return WorldModel(perception, network, generator, center, scale, history)
+
+
+# -------------    explanation    ---------------------------------------------
+def forecast_errors(model: WorldModel, frames: NDArray, actions: NDArray, rng: np.random.Generator) -> dict[str, NDArray]:
+    """(HORIZON, vehicles) mean position error of simple forecasts, of dreams, and of dreams driven by another car's actions."""
     end = PROMPT_LENGTH + HORIZON
-    truth = vehicle_positions(held_out["frames"][:, PROMPT_LENGTH:end])
-    last = vehicle_positions(held_out["frames"][:, PROMPT_LENGTH - 2:PROMPT_LENGTH])
+    truth = vehicle_positions(frames[:, PROMPT_LENGTH:end])
+    last = vehicle_positions(frames[:, PROMPT_LENGTH - 2:PROMPT_LENGTH])
     ticks = np.arange(1, HORIZON + 1)[None, :, None, None]
     forecasts = {
         "hold last frame": np.repeat(last[:, 1:], HORIZON, axis=1),
         "constant velocity": last[:, 1:] + (last[:, 1] - last[:, 0])[:, None] * ticks,
+        "dream, tau 0": vehicle_positions(model.imagine(frames, actions, 0.0, rng)[0]),
+        f"dream, tau {TEMPERATURE:g}": vehicle_positions(model.imagine(frames, actions, TEMPERATURE, rng)[0]),
+        "dream, tau 0, wrong actions": vehicle_positions(model.imagine(frames, np.roll(actions, 1, axis=0), 0.0, rng)[0]),
     }
-    errors = {label: np.linalg.norm(forecast - truth, axis=-1).mean(axis=0) for label, forecast in forecasts.items()}
+    return {label: np.linalg.norm(forecast - truth, axis=-1).mean(axis=0) for label, forecast in forecasts.items()}
 
-    scenarios = (("dream, tau 0", 0.0, 0), (f"dream, tau {TEMPERATURE:g}", TEMPERATURE, 0), ("dream, tau 0, wrong actions", 0.0, 1))
-    for label, temperature, action_shift in scenarios:
-        actions = np.roll(held_out["actions"], action_shift, axis=0)
-        prompt = np.concatenate([held_latents[:, :PROMPT_LENGTH], actions[:, :PROMPT_LENGTH]], axis=-1)
-        result = dream(network, generator, prompt, actions[:, PROMPT_LENGTH:end - 1], temperature, rng)
-        dreamed = decode(perception, result["samples"] * scale + center)
-        errors[label] = np.linalg.norm(vehicle_positions(dreamed) - truth, axis=-1).mean(axis=0)
-        print(f"{label}: largest cached-vs-training difference {result['cache_difference']:.1e}")
 
+def print_errors(errors: dict[str, NDArray]) -> None:
     reported = (1, 5, 10, HORIZON)
     print("\nmean position error over the first n dreamed steps")
     print(f"  {'':40s}" + "".join(f"{f'n={upto}':>8s}" for upto in reported))
@@ -304,34 +294,135 @@ def main():
         for name, part in (("ego", error[:, 0]), ("drifters", error[:, 1:].mean(axis=1))):
             print(f"  {label + ', ' + name:40s}" + "".join(f"{part[:upto].mean():8.3f}" for upto in reported))
 
-    episode = 0
-    own_prompt = np.concatenate([held_latents[:, :PROMPT_LENGTH], held_out["actions"][:, :PROMPT_LENGTH]], axis=-1)
-    repeated = lambda values: np.repeat(values[episode:episode + 1], NUM_DREAMS, axis=0)
-    result = dream(network, generator, repeated(own_prompt), repeated(held_out["actions"][:, PROMPT_LENGTH:end - 1]),
-                   TEMPERATURE, rng)
-    dreams = vehicle_positions(decode(perception, result["samples"] * scale + center))
-    path = vehicle_positions(held_out["frames"][episode])
 
-    figure, (curve, horizon, arena) = plt.subplots(1, 3, figsize=(16, 4.5))
-    curve.plot(history, linewidth=0.6)
-    curve.set(xlabel="step", ylabel="weighted mixture nll", title="memory training")
-
+def plot_horizon(errors: dict[str, NDArray]) -> Figure:
+    figure, axes = plt.subplots(1, 2, figsize=(12, 5.2), sharey=True)
     for index, (label, error) in enumerate(errors.items()):
-        horizon.plot(np.arange(1, HORIZON + 1), error[:, 0], color=f"C{index}", label=f"{label}, ego")
-        horizon.plot(np.arange(1, HORIZON + 1), error[:, 1:].mean(axis=1), color=f"C{index}", linestyle="--")
-    horizon.set(xlabel="dreamed steps", ylabel="position error", title="held-out error by horizon (dashed: drifters)")
-    horizon.legend(fontsize=6)
+        for axis, part in zip(axes, (error[:, 0], error[:, 1:].mean(axis=1))):
+            axis.plot(np.arange(1, len(error) + 1), part, color=f"C{index}", label=label)
+    axes[0].set(title="controlled vehicle", xlabel="dreamed steps", ylabel="mean position error")
+    axes[1].set(title="drifters, whose turns are random", xlabel="dreamed steps")
+    shared_legend(figure)
+    return figure
 
-    for vehicle in range(NUM_VEHICLES):
-        arena.plot(path[:end, vehicle, 0], path[:end, vehicle, 1], color=f"C{vehicle}", alpha=0.35, linewidth=3)
-        arena.plot(path[:PROMPT_LENGTH, vehicle, 0], path[:PROMPT_LENGTH, vehicle, 1], color=f"C{vehicle}", linewidth=3)
-        for sample in dreams[:, :, vehicle]:
-            arena.plot(sample[:, 0], sample[:, 1], color=f"C{vehicle}", linestyle="--", linewidth=0.8)
-    arena.set(xlim=(-1.2, 1.2), ylim=(-1.2, 1.2), aspect="equal",
-              title="truth (faint), prompt (solid), dreams (dashed)")
+
+def vehicle_name(vehicle: int) -> str:
+    return "controlled vehicle" if vehicle == 0 else f"drifter {vehicle}"
+
+
+def draw_arena(axis, title: str) -> None:
+    axis.set(xlim=(-1.2, 1.2), ylim=(-1.2, 1.2), aspect="equal", title=title)
+
+
+def plot_dreams(model: WorldModel, frames: NDArray, actions: NDArray, rng: np.random.Generator, episodes: tuple = (0, 1, 2)) -> Figure:
+    """Real paths of a few episodes, with NUM_DREAMS dreams that start from the same prompt."""
+    figure, axes = plt.subplots(1, len(episodes), figsize=(12, 5.2), squeeze=False)
+    for axis, episode in zip(axes[0], episodes):
+        repeated = lambda values: np.repeat(values[episode:episode + 1], NUM_DREAMS, axis=0)
+        dreams = vehicle_positions(model.imagine(repeated(frames), repeated(actions), TEMPERATURE, rng)[0])
+        path = vehicle_positions(frames[episode, :PROMPT_LENGTH + HORIZON])
+        for vehicle in range(NUM_VEHICLES):
+            axis.plot(*path[:, vehicle].T, color=f"C{vehicle}", alpha=0.35, linewidth=3, label=f"{vehicle_name(vehicle)}: truth")
+            axis.plot(*path[:PROMPT_LENGTH, vehicle].T, color=f"C{vehicle}", linewidth=3, label=f"{vehicle_name(vehicle)}: prompt")
+            for sample in dreams[:, :, vehicle]:
+                axis.plot(*sample.T, color=f"C{vehicle}", linestyle="--", linewidth=1, label=f"{vehicle_name(vehicle)}: dreams")
+        draw_arena(axis, f"episode {episode}")
+    shared_legend(figure, columns=NUM_VEHICLES)
+    return figure
+
+
+def feature_names() -> list[str]:
+    vehicles = ["ego"] + [f"drifter {n}" for n in range(1, NUM_VEHICLES)]
+    return [f"{vehicle} {feature.name.lower()}" for vehicle in vehicles for feature in VehicleFeature]
+
+
+def plot_traversal(model: WorldModel, frames: NDArray, step: float = 1.0) -> Figure:
+    """Mean change of every frame feature as each latent coordinate moves up by `step` of its own standard deviations."""
+    latents = model.see(frames[:, ::10]).reshape(-1, LATENT_DIMENSION)[:500]
+    changes = np.stack([
+        (model.picture(latents + step / 2 * direction) - model.picture(latents - step / 2 * direction)).mean(axis=0)
+        for direction in np.eye(LATENT_DIMENSION)
+    ])
+    limit = np.abs(changes).max()
+    figure, axis = plt.subplots(figsize=(12, 7))
+    image = axis.imshow(changes, cmap="PRGn", vmin=-limit, vmax=limit, aspect="auto")
+    axis.set_xticks(range(INPUT_DIMENSION), feature_names(), rotation=60, ha="right")
+    axis.set_yticks(range(LATENT_DIMENSION), [f"z{n}" for n in range(LATENT_DIMENSION)])
+    axis.set_title("What each latent coordinate moves")
+    figure.colorbar(image, ax=axis, label="change per standard deviation")
     figure.tight_layout()
-    figure.savefig(OUTPUT_PATH, dpi=140)
-    plt.show()
+    return figure
+
+
+def surprise(model: WorldModel, frames: NDArray, actions: NDArray) -> NDArray:
+    """(episodes, SEQUENCE_LENGTH - 1) negative log likelihood of each next latent under Memory's mixture."""
+    latents = model.see(frames[:, :SEQUENCE_LENGTH])
+    model.network.eval()
+    output = model.network.forward(np.concatenate([latents, actions[:, :SEQUENCE_LENGTH]], axis=-1))
+    next_step = output[:, :-1, 0] if output.ndim == 4 else output[:, :-1]
+    loss, values = PackedMixtureNLL(model.generator.head), np.empty(next_step.shape[:2])
+    for episode, tick in np.ndindex(values.shape):
+        values[episode, tick] = loss.forward(next_step[episode:episode + 1, tick:tick + 1], latents[episode:episode + 1, tick + 1:tick + 2])
+    return values
+
+
+def turn_changes(frames: NDArray) -> NDArray:
+    """(episodes, length - 2) largest change of turning rate over the drifters, which marks a switch of direction."""
+    vehicles = frames.reshape(*frames.shape[:2], NUM_VEHICLES, DATA_DIMENSION)[:, :, 1:]
+    heading = np.arctan2(2 * vehicles[..., VehicleFeature.SIN] - 1, 2 * vehicles[..., VehicleFeature.COS] - 1)
+    turn = wrap_angle(np.diff(heading, axis=1))
+    return np.abs(np.diff(turn, axis=1)).max(axis=-1)
+
+
+def plot_surprise(model: WorldModel, frames: NDArray, actions: NDArray, episode: int = 0, count: int = 100) -> Figure:
+    """One episode tick by tick, and over many episodes, the surprise on ticks with and without a switch."""
+    values = surprise(model, frames[:count], actions[:count])[:, 1:]
+    changes = turn_changes(frames[:count, :SEQUENCE_LENGTH])
+    switched = changes > 0.02
+    ticks = np.arange(2, SEQUENCE_LENGTH)
+    figure, (line, spread) = plt.subplots(1, 2, figsize=(12, 5.4), gridspec_kw={"width_ratios": [2, 1]})
+    line.plot(ticks, values[episode], marker=".", color="#118ab2", label="surprise")
+    line.vlines(ticks[switched[episode]], 0, 1, transform=line.get_xaxis_transform(), color="#ef476f", alpha=0.5, label="a drifter changes its turn")
+    line.legend()
+    line.set(title="one episode", xlabel="tick", ylabel="surprise (nll of what came next)")
+    bins = np.linspace(*np.percentile(values, [0.5, 99.5]), 40)
+    spread.hist(values[~switched], bins=bins, density=True, alpha=0.6, color="#118ab2", label=f"no change, mean {values[~switched].mean():.1f}")
+    spread.hist(values[switched], bins=bins, density=True, alpha=0.6, color="#ef476f", label=f"change, mean {values[switched].mean():.1f}")
+    spread.set(title=f"{count} episodes", xlabel="surprise")
+    spread.legend()
+    figure.tight_layout()
+    return figure
+
+
+def plot_history(history: list) -> Figure:
+    figure, axis = plt.subplots(figsize=(10, 4.8))
+    axis.plot(smooth(history), color="black", label="20-step average")
+    axis.legend()
+    axis.set(xlabel="step", ylabel="weighted mixture nll", title="Memory training")
+    figure.tight_layout()
+    return figure
+
+
+def main():
+    seed_layers(SEED)
+    data = RandomDatasetGenerator(random_seed=SEED)
+    train_frames, train_actions, _ = data.generate("world", num_samples=NUM_TRAIN_EPISODES)
+    held_frames, held_actions, _ = data.generate("world", num_samples=NUM_HELD_OUT_EPISODES)
+
+    model = train_world_model(train_frames, train_actions)
+    seen = vehicle_positions(model.picture(model.see(held_frames)))
+    print(f"held-out position error through perception alone: {np.abs(seen - vehicle_positions(held_frames)).mean():.4f}")
+    errors = forecast_errors(model, held_frames, held_actions, data.rng)
+    print_errors(errors)
+
+    show_figures("world_model", {
+        "training": plot_history(model.history),
+        "horizon": plot_horizon(errors),
+        "dreams": plot_dreams(model, held_frames, held_actions, data.rng),
+        "latent": model.perception.plot_latent(x=train_frames.reshape(-1, INPUT_DIMENSION)[:2000]),
+        "traversal": plot_traversal(model, held_frames),
+        "surprise": plot_surprise(model, held_frames, held_actions),
+    })
 
 
 if __name__ == "__main__":

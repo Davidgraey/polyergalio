@@ -16,9 +16,7 @@ Concerns
 backward() is not defined for a fitted model. A model that has a useful gradient (a linear model's
 coefficients) sets gradient_<name> itself, so parameters, get_gradients and `-=` behave as they do on a layer.
 """
-from __future__ import annotations
 
-import logging
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -26,8 +24,7 @@ from numpy.typing import NDArray
 
 from polyergalio.base_model import BasalEstimator
 from polyergalio.models.constants import EPSILON
-
-log = logging.getLogger(__name__)
+from polyergalio.validation import check_standardizable
 
 
 def count_arrays(value) -> int:
@@ -125,15 +122,14 @@ class FittedModel(BasalEstimator, ABC):
         """Subtract the mean and divide by the standard deviation; the running input statistics by default."""
         mean = self.x_means if mean is None else mean
         stds = self.x_stds if stds is None else stds
-        if mean is None or data_array.shape[-1] != mean.shape[0]:
-            log.error("initialize process hasn't been done yet!")
+        check_standardizable(data_array, mean)
         return (data_array - mean) / (stds + EPSILON)
 
     def unstandardize(self, data_array: NDArray, mean: NDArray = None, stds: NDArray = None) -> NDArray:
         """Return standardized data to its original units; the running input statistics by default."""
         mean = self.x_means if mean is None else mean
         stds = self.x_stds if stds is None else stds
-        assert data_array.shape[-1] == mean.shape[0]
+        check_standardizable(data_array, mean)
         return data_array * (stds + EPSILON) + mean
 
     def init_standardize(self, x_data: NDArray) -> None:

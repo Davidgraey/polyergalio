@@ -1,26 +1,39 @@
 """
-Standard Spectre, latent Spectre and latent softmax attention on the same task.
+What a mixing layer learns to read: Spectre, latent Spectre and latent softmax attention on four copying tasks.
 
-SpectreAttention computes its per-head spectral gate with a dense head and mixes
-values through a dense projection; it is compared at several Toeplitz band
-radii, from half the sequence length down to none. SpectreLatentAttention
-replaces the dense head and projection with LatentHead layers at several ranks.
-LatentAttention is position-free softmax attention whose queries, keys and
-values are rebuilt from low-rank latents. All layers are built at the same
-width, their parameters are counted, and they are trained on identical data for
-one of four tasks: shift each sequence right by one position, smooth over a
-three-token window, replace every token with the sequence mean, or replace it
-with a similarity-weighted average of all tokens. The last two need no position
-information, which is all LatentAttention has.
+Each task has a known answer to "which input positions should this output position read?", so what a layer learned can
+be laid beside what it should have learned.
+
+    shift : the token one position earlier
+    smooth : a three-token window
+    mean : every token equally
+    similar : tokens weighted by how similar they are, wherever they stand
+
+SpectreAttention filters the sequence: a gate over frequencies, which is the same thing as weights over distances. A
+Toeplitz band adds a few exact taps to the gate. SpectreLatentAttention builds the gate and the values from low-rank
+latents. LatentAttention is softmax attention without positions, so it can weigh tokens by content and cannot tell
+which one came before.
+
+Figures
+    influence_<task> : how much each output position moves when each input position does, true and learned
+    cost : test error against parameter count, with the error of always answering the average
 
 Run: python NNet_spectre_latent_example.py
 """
 
 import numpy as np
-from polyergalio.models.layers.latent_attention import LatentAttention
-from polyergalio.models.layers.spectre_latent_layers import SpectreLatentAttention
-from polyergalio.models.layers.spectre_layers import SpectreAttention
+from matplotlib.figure import Figure
+
+from example_utilities import seed_layers, show_figures
+from polyergalio.generators import RandomDatasetGenerator
+from polyergalio.generators.generator_configs import SequenceConfig
+from polyergalio.generators.sequence_tasks import SequenceGenerator
+from polyergalio.models.layers.attention.latent_attention import LatentAttention
+from polyergalio.models.layers.attention.spectre_latent_layers import SpectreLatentAttention
+from polyergalio.models.layers.attention.spectre_layers import SpectreAttention
 from polyergalio.models.optimizers import Adam
+from polyergalio.visuals.explanation_visuals import plot_influence, position_influence
+from polyergalio.visuals.figure_utils import panel_grid, shared_legend
 
 SEQUENCE_LENGTH = 32
 HIDDEN_DIM = 16
@@ -31,25 +44,21 @@ STEPS = 300
 LEARNING_RATE = 3e-3
 LATENT_RANKS = (4, 8, 16)
 TASKS = ("shift", "smooth", "mean", "similar")
+SHOWN = ("Spectre band=0", "Spectre band=1", "LatentSpectre r=8", "LatentAttention r=8")
+INFLUENCE_SAMPLES = 32
 
 
-def make_data(task: str, samples: int, sequence_length: int, hidden: int, seed: int):
-    """Random sequences and their targets: "shift", "smooth", "mean" or "similar"."""
-    x = np.random.default_rng(seed).normal(size=(samples, sequence_length, hidden))
-    if task == "shift":
-        y = np.zeros_like(x)
-        y[:, 1:] = x[:, :-1]
-    elif task == "smooth":
-        padded = np.pad(x, ((0, 0), (1, 1), (0, 0)))
-        y = (padded[:, :-2] + padded[:, 1:-1] + padded[:, 2:]) / 3
-    elif task == "mean":
-        y = np.broadcast_to(x.mean(axis=1, keepdims=True), x.shape).copy()
-    elif task == "similar":
-        scores = np.einsum("btd,bsd->bts", x, x) / np.sqrt(hidden)
-        weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
-        y = np.einsum("bts,bsd->btd", weights / weights.sum(axis=-1, keepdims=True), x)
-    else:
-        raise ValueError(f"task must be one of {TASKS}, got {task!r}")
+def draw_set(task: str, samples: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Random sequences and their targets, one of the generators' feature sequence tasks."""
+    x, y, _ = RandomDatasetGenerator(random_seed=seed).generate(
+        "sequence",
+        sequence_task=task,
+        num_samples=samples,
+        min_seq_length=SEQUENCE_LENGTH,
+        max_seq_length=SEQUENCE_LENGTH,
+        num_features=HIDDEN_DIM,
+        verbose=False,
+    )
     return x, y
 
 
@@ -124,31 +133,55 @@ def compare(models: dict, train_set, test_set, steps: int = STEPS, learning_rate
     return rows, curves, outputs
 
 
-def output_agreement(outputs: dict, reference: str) -> dict:
-    """Correlation between each model's test outputs and the reference model's."""
-    base = outputs[reference].ravel()
-    return {name: float(np.corrcoef(base, out.ravel())[0, 1]) for name, out in outputs.items() if name != reference}
+def true_mixing(task: str):
+    """The function a task asks for, (batch, length, hidden) -> the same shape."""
+    rule = getattr(SequenceGenerator(np.random.default_rng(0)), task)
+
+    def mix(x: np.ndarray) -> np.ndarray:
+        lengths = np.full(len(x), x.shape[1])
+        return rule(x, lengths, np.ones(x.shape[:2], dtype=bool), SequenceConfig(sequence_task=task))
+
+    return mix
+
+
+def draw_influence(task: str, models: dict, x: np.ndarray, shown=SHOWN) -> Figure:
+    """The task's own influence matrix, then that of each shown model."""
+    panels = {"true": position_influence(true_mixing(task), x)}
+    panels.update({name: position_influence(models[name].forward, x) for name in shown if name in models})
+    return plot_influence(panels, f"{task}: which input position moves which output position")
+
+
+def plot_cost(results: dict[str, list[dict]], baselines: dict[str, float]) -> Figure:
+    """Test error against parameters, one panel per task and one colour per kind of layer."""
+    figure, axes = panel_grid(len(results))
+    kinds = list(dict.fromkeys(row["model"].split()[0] for rows in results.values() for row in rows))
+    for axis, (task, rows) in zip(axes, results.items()):
+        for index, kind in enumerate(kinds):
+            members = [row for row in rows if row["model"].split()[0] == kind]
+            axis.scatter([row["parameters"] for row in members], [row["test mse"] for row in members], color=f"C{index}", label=kind)
+        axis.axhline(baselines[task], color="gray", linestyle=":", label="answering the average")
+        axis.set(title=task, xlabel="parameters", yscale="log")
+    axes[0].set_ylabel("test mean squared error")
+    shared_legend(figure)
+    return figure
 
 
 def main() -> None:
-    models = build_models(SEQUENCE_LENGTH, HIDDEN_DIM, NUM_HEADS)
-    reference = "Spectre band=0"
-    print(f"sequence {SEQUENCE_LENGTH}, hidden {HIDDEN_DIM}, heads {NUM_HEADS}\n")
-    print("--- initialised ---")
-    for name, count in parameter_counts(models).items():
-        print(f"{name:22s} {count:6d} parameters")
-
+    seed_layers(0)
+    print(f"sequence {SEQUENCE_LENGTH}, hidden {HIDDEN_DIM}, heads {NUM_HEADS}, {STEPS} steps")
+    results, baselines, figures = {}, {}, {}
     for task in TASKS:
-        train_set = make_data(task, TRAIN_SAMPLES, SEQUENCE_LENGTH, HIDDEN_DIM, seed=0)
-        test_set = make_data(task, TEST_SAMPLES, SEQUENCE_LENGTH, HIDDEN_DIM, seed=1)
+        train_set = draw_set(task, TRAIN_SAMPLES, seed=0)
+        test_set = draw_set(task, TEST_SAMPLES, seed=1)
         models = build_models(SEQUENCE_LENGTH, HIDDEN_DIM, NUM_HEADS)
-        rows, _, outputs = compare(models, train_set, test_set)
-        agreement = output_agreement(outputs, reference)
-        print(f"\n--- task: {task} (correlation is with {reference}) ---")
-        for row in rows:
-            corr = agreement.get(row["model"])
-            tail = "" if corr is None else f", correlation {corr:.3f}"
-            print(f"{row['model']:22s} train {row['train mse']:.4f}, test {row['test mse']:.4f}{tail}")
+        results[task], _, _ = compare(models, train_set, test_set)
+        baselines[task] = float(test_set[1].var())
+        print(f"\n--- {task}: answering the average gives {baselines[task]:.4f} ---")
+        for row in results[task]:
+            print(f"{row['model']:22s} {row['parameters']:6d} parameters  train {row['train mse']:.4f}  test {row['test mse']:.4f}")
+        figures[f"influence_{task}"] = draw_influence(task, models, test_set[0][:INFLUENCE_SAMPLES])
+    figures["cost"] = plot_cost(results, baselines)
+    show_figures("spectre_latent", figures)
 
 
 if __name__ == "__main__":

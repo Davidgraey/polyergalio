@@ -6,7 +6,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 
-
 # -------------    weight initilization functions    ---------------
 def lecun(rng, ni: int, no: int) -> NDArray:
     """variance 1 / ni; linear, selu and tanh-like layers"""
@@ -62,7 +61,7 @@ def siren(
 
 
 def complex_glorot(rng, ni: int, no: int) -> NDArray:
-    """Rayleigh magnitude, uniform phase, E|w|^2 = 2 / (ni + no); Trabelsi et al. 2018"""
+    """Rayleigh magnitude, uniform phase (glorot), E|w|^2 = 2 / (ni + no); Trabelsi et al. 2018"""
     magnitude = rng.rayleigh(scale=1 / np.sqrt(ni + no), size=(ni, no))
     phase = rng.uniform(-np.pi, np.pi, size=(ni, no))
     return magnitude * np.exp(1j * phase)
@@ -86,6 +85,7 @@ WEIGHT_INIT_DISPATCHER = {
     "sigmoid": glorot,
     "tanh": glorot,
     "softmax": glorot,
+    "softmax_one": glorot,
     "selu": lecun,
     "sine": siren,
     "kaiming": kaiming,

@@ -1,9 +1,9 @@
 import numpy as np
 from numpy.typing import NDArray
 from scipy.spatial.distance import cdist, pdist
-from polyergalio.utilities import preformat_expected_shapes
-from polyergalio.models.constants import EPSILON, GLOBAL_DTYPE
 
+from polyergalio.models.constants import EPSILON, GLOBAL_DTYPE
+from polyergalio.utilities import preformat_expected_shapes
 
 
 ########### DISTANCES ###########
@@ -117,7 +117,7 @@ def cosine_similarity(x: NDArray, y: NDArray) -> NDArray:
     """
     requires numpy v1.7+ for 'where' in np.divide()
     numpy array is [samples, dimension_1, dimension_2, ...]
-    we will compute cosine distance per samples input_dimension
+    we will compute cosine distance per samples dimension
         input array is [500, 5] - output will be [500, 1]
     :param x:
     :param y:

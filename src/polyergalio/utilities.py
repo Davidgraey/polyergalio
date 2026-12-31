@@ -1,17 +1,17 @@
 """
-Utility functions for polyergalio package --- helpers, etc.
+Utility functions for polyergalio package
 """
-from __future__ import annotations
 
 import time
 from datetime import datetime, timedelta
 from functools import lru_cache, wraps
-from typing import Optional, Callable, Iterable
+from typing import Callable, Iterable, Optional
 
 import numpy as np
 from numpy.typing import NDArray
 
-from polyergalio.models.constants import EPSILON, GLOBAL_DTYPE
+from polyergalio.models.constants import EPSILON, GLOBAL_DTYPE, LOG_TWO_PI
+from polyergalio.validation import check_standardizable
 
 
 # -------------- Decorators  --------------
@@ -83,11 +83,12 @@ def preformat_expected_shapes(x: NDArray, y: NDArray) -> tuple[NDArray, NDArray]
     return x_prime, y_prime
 
 
-def rolling_windows_nd(data: NDArray,
-                       window_size: int,
-                       num_overlap: int = 0,
-                       axis: int = 0,
-                       ) -> NDArray:
+def rolling_windows_nd(
+    data: NDArray,
+    window_size: int,
+    num_overlap: int = 0,
+    axis: int = 0,
+) -> NDArray:
     """
     Given a data array, create overlapping, "rolling" windows using numpy stride tricks
     If we provide some data that is (num_samples, sequence, embedding), such as text data
@@ -99,7 +100,7 @@ def rolling_windows_nd(data: NDArray,
     ----------
     data : data array, of at least 2 dimensions
     window : the size (int) of the window
-    axis : the target input_dimension to tile / roll our windows over.  The specified input_dimension will be expanded into NxM
+    axis : the target dimension to tile / roll our windows over.  The specified dimension will be expanded into NxM
         dimensions, where Nis the number of windows, and M is the window size.
     num_overlap : the number of indices to overlap each window
 
@@ -111,29 +112,30 @@ def rolling_windows_nd(data: NDArray,
     target_length = data_shape[axis]
 
     if num_overlap > window_size:
-        print('rollingWindows: num_overlap > window, so setting to window-1')
-        num_overlap = window_size - 1 # shift by one
+        print("rollingWindows: num_overlap > window, so setting to window-1")
+        num_overlap = window_size - 1  # shift by one
 
     shift_length = window_size - num_overlap
     num_windows = np.ceil((target_length - window_size + 1) / shift_length).astype(int)
 
     new_shape = np.insert(
-        np.delete(data_shape, axis),
-        axis,
-        values=[num_windows, window_size]
+        np.delete(data_shape, axis), axis, values=[num_windows, window_size]
     )
     # new shape - (batch, window_count, window_size, latent_space)
 
     # strides = data.strides[:-1] + (data.strides[-1] * num_Shift, data.strides[-1])
     _leading = data.strides[:axis]
     target = [data.strides[axis] * shift_length, data.strides[axis]]  # expanded to 2D
-    _trail = data.strides[axis+1:]
+    _trail = data.strides[axis + 1 :]
 
     strides = (*_leading, *target, *_trail)
 
-    windowed_indices = np.lib.stride_tricks.as_strided(data, shape=new_shape, strides=strides)
+    windowed_indices = np.lib.stride_tricks.as_strided(
+        data, shape=new_shape, strides=strides
+    )
 
     return windowed_indices
+
 
 def flatten_containers(container: Iterable):
     flattened = []
@@ -174,7 +176,9 @@ def shape_conflict(produced: tuple, expected: tuple) -> Optional[str]:
     if (produced is None) or (expected is None):
         return None
 
-    for offset, (made, wanted) in enumerate(zip(reversed(produced), reversed(expected)), start=1):
+    for offset, (made, wanted) in enumerate(
+        zip(reversed(produced), reversed(expected)), start=1
+    ):
         if (made is None) or (wanted is None):
             continue
         if made != wanted:
@@ -201,7 +205,9 @@ def standardize_data(design_matrix: NDArray, axis=0):
     return (design_matrix - array_mean) / array_std
 
 
-def update_running_standardize(model, new_data_mean, new_data_std, new_data_count) -> None:
+def update_running_standardize(
+    model, new_data_mean, new_data_std, new_data_count
+) -> None:
     """
     proportionally update the running mean and standard deviation for standardization processes
     Parameters
@@ -215,20 +221,27 @@ def update_running_standardize(model, new_data_mean, new_data_std, new_data_coun
     No returns - we update the model params with the updated mean, STD DEV and num_seen_samples
     """
     full_count = model.num_seen_samples + new_data_count
-    full_mean = (model.num_seen_samples  * model.x_means + new_data_count * new_data_mean) / full_count
-    var1 = model.x_stds ** 2
-    var2 = new_data_std ** 2
+    full_mean = (
+        model.num_seen_samples * model.x_means + new_data_count * new_data_mean
+    ) / full_count
+    var1 = model.x_stds**2
+    var2 = new_data_std**2
 
     # error sum of squares
-    sum_square_errors = var1 * (model.num_seen_samples  - 1) + var2 * (new_data_count - 1)
+    sum_square_errors = var1 * (model.num_seen_samples - 1) + var2 * (
+        new_data_count - 1
+    )
     # total group sum of squares
-    sum_squares = (model.x_means - full_mean) ** 2 * model.num_seen_samples  + (new_data_mean - full_mean) ** 2 * new_data_count
+    sum_squares = (model.x_means - full_mean) ** 2 * model.num_seen_samples + (
+        new_data_mean - full_mean
+    ) ** 2 * new_data_count
     full_var = (sum_square_errors + sum_squares) / (full_count - 1)
     full_std = np.sqrt(full_var)
 
     model.x_means = full_mean
     model.x_stds = full_std
     model.num_seen_samples = full_count
+
 
 def standardize(model, data_array: NDArray) -> NDArray:
     """
@@ -241,10 +254,9 @@ def standardize(model, data_array: NDArray) -> NDArray:
     -------
     the mean and standard deviation of the data array
     """
-    if model.x_means is None or data_array.shape[-1] != model.x_means.shape[0]:
-        log.error("initialize process hasn't been done yet!")
-
+    check_standardizable(data_array, model.x_means)
     return (data_array - model.x_means) / (model.x_stds + EPSILON)
+
 
 def unstandardize(model, data_array: NDArray) -> NDArray:
     """
@@ -257,9 +269,9 @@ def unstandardize(model, data_array: NDArray) -> NDArray:
     -------
     the data, transformed back into the original unit space
     """
-    assert data_array.shape[-1] == model.x_means.shape[0]
-
+    check_standardizable(data_array, model.x_means)
     return data_array * (model.x_stds + EPSILON) + model.x_means
+
 
 def init_standardize(model, x_data: NDArray) -> None:
     """
@@ -279,5 +291,33 @@ def init_standardize(model, x_data: NDArray) -> None:
         model.update_running_standardize(
             new_data_mean=np.mean(x_data, axis=0),
             new_data_std=np.std(x_data, axis=0),
-            new_data_count=x_data.shape[0])
+            new_data_count=x_data.shape[0],
+        )
     pass
+
+
+def log_sum_exp(values: NDArray, axis: int = -1) -> NDArray:
+    """stable log of the summed exponentials along axis"""
+    peak = values.max(axis=axis, keepdims=True)
+    return np.squeeze(
+        peak + np.log(np.exp(values - peak).sum(axis=axis, keepdims=True)), axis=axis
+    )
+
+
+def soft_bound(raw: NDArray, bound: float) -> NDArray:
+    """smoothly bound raw to (-bound, bound), for a log variance or log scale whose exp must not overflow"""
+    return bound * np.tanh(raw / bound)
+
+
+def soft_bound_derivative(bounded: NDArray, bound: float) -> NDArray:
+    """derivative of soft_bound at the raw value that gave bounded"""
+    return 1.0 - (bounded / bound) ** 2
+
+
+def gaussian_log_density(
+    x: NDArray, means: NDArray, log_variances: NDArray, axis: int = -1
+) -> NDArray:
+    """log N(x | means, diag(exp(log_variances))), summed along axis"""
+    return -0.5 * (
+        LOG_TWO_PI + log_variances + (x - means) ** 2 * np.exp(-log_variances)
+    ).sum(axis=axis)

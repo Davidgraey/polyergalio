@@ -3,7 +3,7 @@ from typing import Optional
 import numpy as np
 from numpy.typing import NDArray
 
-from polyergalio.models.activations import masked_softmax
+from polyergalio.models.activations import softmax
 from polyergalio.models.constants import (
     DECISION_TYPES,
     EPSILON
@@ -122,9 +122,7 @@ def fit_temperatures(
         answer_rows = answer[rows][:, None]
         losses = []
         for t in grid:
-            _probs = masked_softmax(logits=logits[rows],
-                                    token_mask=token_mask[rows],
-                                    temperature=t)
+            _probs = softmax(logits[rows], mask=token_mask[rows], temperature=t)
             _per_row = np.take_along_axis(_probs, answer_rows, axis=-1)
             _nll = -1 * (np.mean(np.log(np.maximum(_per_row, EPSILON))))
 
@@ -146,5 +144,5 @@ def calibrated_probabilities(
         [temperatures.get(b, 1.0) for b in row_buckets(token_mask, decisiontypes)]
     )
 
-    return masked_softmax(logits, token_mask, row_temperature)
+    return softmax(logits, mask=token_mask, temperature=row_temperature)
 

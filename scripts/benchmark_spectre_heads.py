@@ -6,14 +6,14 @@ import time
 import numpy as np
 
 from polyergalio.models.layers import SpectreAttention, SpectrePooledAttention
-from polyergalio.models.layers.attention_heads import DenseHead, merge_heads, split_heads
-from polyergalio.models.layers.spectre_layers import SpectreDecoderAttention
+from polyergalio.models.layers.attention.attention_heads import DenseHead, merge_heads, split_heads
+from polyergalio.models.layers.attention.spectre_layers import SpectreDecoderAttention
 # (8, 64, 128, 4), (16, 128, 256, 4), (16, 128, 256, 16), (4, 512, 512, 8),
 CONFIGS = [(2, 512, 1200, 20), (8, 512, 1200, 20), (16, 512, 1200, 20)]
 DTYPES = ("float64", "float32")
 REPEATS = 10
 
-MATMUL = (DenseHead.pre_activation, DenseHead.forward, DenseHead.backward)
+MATMUL = (DenseHead.distribute_to_heads, DenseHead.forward, DenseHead.backward)
 
 
 def einsum_pre_activation(self, input_data):
@@ -60,7 +60,7 @@ def median_ms(function):
 
 
 def use(implementation):
-    DenseHead.pre_activation, DenseHead.forward, DenseHead.backward = implementation
+    DenseHead.distribute_to_heads, DenseHead.forward, DenseHead.backward = implementation
 
 
 def time_layer(make, implementation, shape, dtype):
@@ -86,7 +86,7 @@ def describe_build():
 
 if __name__ == "__main__":
     describe_build()
-    print(f"{'shape (B, T, H, model_heads)':26s}{'dtype':9s}{'layer':22s}{'einsum fwd/step':>18s}{'matmul fwd/step':>18s}{'step speedup':>14s}")
+    print(f"{'shape (B, T, H, heads)':26s}{'dtype':9s}{'layer':22s}{'einsum fwd/step':>18s}{'matmul fwd/step':>18s}{'step speedup':>14s}")
     for shape in CONFIGS:
         for dtype in DTYPES:
             for name, make in LAYERS.items():

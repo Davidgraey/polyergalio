@@ -6,20 +6,17 @@ from typing import Optional
 import numpy as np
 from numpy.typing import NDArray
 
+from polyergalio.models.fft_utilities import hartley, hartley_2d
 from polyergalio.models.layers.basic_layers import FullyConnectedLayer, Layer, NormalizeLayer
 
 
-def hartley(x_array: NDArray, axis: int = -1) -> NDArray:
-    x_freq = np.fft.fft(x_array, axis=axis)
-    return x_freq.real - x_freq.imag
-
-
-def hartley_2d(x_array: NDArray, axes: tuple = (-2, -1)) -> NDArray:
-    x_freq = np.fft.fft2(x_array, axes=axes)
-    return x_freq.real - x_freq.imag
-
-
 class FrequencyFFT(Layer):
+    """
+    Windowed Hartley transform of audio: each window is tapered by a Blackman kernel, then transformed.
+
+    Input shape: (number of windows, window_size)
+    Output shape: (number of windows, window_size)
+    """
     cache_names = ("in_shape",)
 
     def __init__(self, max_sequence_length: int, window_size: int):
@@ -52,7 +49,7 @@ class FrequencyFFT(Layer):
         Parameters
         ----------
         incoming_x : (number_of_windows, samples per window)
-        mask : unused; the transform mixes only within a window's own samples, never across windows, num_kept for
+        mask : unused; the transform mixes only within a window's own samples, never across windows, kept for
             pass-through compatibility with the graph
 
         Returns
@@ -82,6 +79,11 @@ class HartleyLayer(Layer, ABC):
     preserves_shape = True
 
     def __init__(self, use_2d: bool = True):
+        """
+        Parameters
+        ----------
+        use_2d : transform over the last two axes, sequence and hidden; False transforms the last axis alone
+        """
         super().__init__()
         self.use_2d = use_2d
 
@@ -97,6 +99,7 @@ class HartleyLayer(Layer, ABC):
 
 
 class FourierLayer(HartleyLayer):
+    """Hartley transform, mixing tokens without learned weights (FNet)."""
     #  https://ieeexplore.ieee.org/document/9616294
 
     def forward(self, incoming_x: NDArray, mask: Optional[NDArray] = None) -> NDArray:
@@ -114,6 +117,7 @@ class FourierLayer(HartleyLayer):
 
 
 class InverseFourierLayer(HartleyLayer):
+    """Inverse Hartley transform; stacked on a FourierLayer with the same use_2d, it restores the input."""
     # https://arxiv.org/pdf/2502.18394
     cache_names = ("scale",)
 
@@ -136,9 +140,22 @@ class InverseFourierLayer(HartleyLayer):
 
 
 class FourierAttention(Layer):
+    """
+    FNet-style mixing block: a Fourier layer, then a feed-forward layer, each with a residual connection and a norm.
+
+    Input shape: (batch, sequence, ni), or (batch, ni) when use_2d is False
+    Output shape: the input's
+    """
     parameter_names = ("norm_a", "fc", "norm_b")
 
     def __init__(self, ni: int, no: int, use_2d: bool = True):
+        """
+        Parameters
+        ----------
+        ni : width of the input
+        no : width of the output, must equal ni for the residual connections
+        use_2d : mix over the sequence and hidden axes; False mixes the hidden axis alone
+        """
         super().__init__()
         assert ni == no, f"the feed forward residual needs matching widths, got ni={ni} no={no}"
         self.ni, self.no, self.use_2d = ni, no, use_2d
@@ -156,7 +173,7 @@ class FourierAttention(Layer):
         ----------
         x_data : (batch, sequence, hidden), or (batch, hidden) when use_2d is False
         training_now : None follows the layer's train() / eval() mode
-        mask : unused; neither the FFT mixing nor the per-position norm and feed-forward sublayers need it, num_kept
+        mask : unused; neither the FFT mixing nor the per-position norm and feed-forward sublayers need it, kept
             for pass-through compatibility
         """
         if self.fftlayer.use_2d:

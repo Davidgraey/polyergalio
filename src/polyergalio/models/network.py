@@ -34,7 +34,9 @@ from numpy.typing import NDArray
 from polyergalio.base_model import BasalEstimator, resolve_data_types
 from polyergalio.composite_model import Composite, CompositeNode
 from polyergalio.models.constants import ANY_SHAPE
+from polyergalio.models.validation import CacheError, has_forward_cache
 from polyergalio.utilities import shape_conflict
+from polyergalio.validation import GraphError, ShapeError, StateError
 
 INPUT_NAME = "input"
 GRADIENT_PREFIX = "gradient_"
@@ -134,11 +136,14 @@ class Node(CompositeNode):
         """Add the gradient consumer sent back along its edge at position."""
         if self in gradients:
             if gradients[self].shape != part.shape:
-                raise ValueError(
+                raise ShapeError(
                     f"{consumer.name!r} sent a {part.shape} gradient to "
                     f"{self.name!r}, but another consumer already "
                     f"sent {gradients[self].shape} -- every consumer "
-                    "of a shared source has to agree on its shape"
+                    "of a shared source has to agree on its shape",
+                    name=self.name,
+                    expected=gradients[self].shape,
+                    actual=part.shape,
                 )
             gradients[self] = gradients[self] + part
         else:
@@ -156,7 +161,7 @@ class Node(CompositeNode):
         incoming = tuple(source.shape_for(self, position) for position, source in enumerate(self.sources))
         resolved = self.layer.infer_output_shapes(incoming) if incoming else self.layer.shapes["output"]
         if len(resolved) != 1:
-            raise ValueError(
+            raise GraphError(
                 f"{self.layer.__class__.__name__}.infer_output_shapes returned "
                 f"{len(resolved)} shapes for one node. A node holds one "
                 "value, so it must yield one shape"
@@ -232,7 +237,7 @@ class RoutingNode(Node):
         incoming = tuple(source.shape_for(self, position) for position, source in enumerate(self.sources))
         resolved = self.layer.infer_output_shapes(incoming) if incoming else self.layer.shapes["output"]
         if len(resolved) != 1 and len(resolved) != self.num_outputs:
-            raise ValueError(
+            raise GraphError(
                 f"{self.layer.__class__.__name__}.infer_output_shapes returned {len(resolved)} shapes, "
                 f"but the layer declares {self.num_outputs or 1}"
             )
@@ -266,7 +271,7 @@ class RoutingNode(Node):
         for output, edges in self.routing.items():
             if any(member is consumer and place == position for member, place in edges):
                 return output
-        raise ValueError(f"{consumer.name!r} reads {self.name!r} at position {position}, but no output is routed to it")
+        raise GraphError(f"{consumer.name!r} reads {self.name!r} at position {position}, but no output is routed to it")
 
     def shape_for(self, consumer: Node, position: int) -> tuple:
         return self.output_shape(self.output_for(consumer, position))
@@ -274,7 +279,7 @@ class RoutingNode(Node):
     def candidate_shape(self, taken: int = 0, replacing: Optional[Node] = None) -> tuple:
         output = next(islice(self.free_outputs(replacing), taken, taken + 1), None)
         if output is None:
-            raise ValueError(self.full_message())
+            raise GraphError(self.full_message())
         return self.output_shape(output)
 
     def full_message(self) -> str:
@@ -293,7 +298,7 @@ class RoutingNode(Node):
         if not any(member is consumer and place == position for edges in self.routing.values() for member, place in edges):
             output = next(self.free_outputs(), None)
             if output is None:
-                raise ValueError(self.full_message())
+                raise GraphError(self.full_message())
             routing = self.copy_routing()
             routing[output] = [(consumer, position)]
             self.routing = routing
@@ -354,22 +359,28 @@ class RoutingNode(Node):
         positions = [place for place, source in enumerate(consumer.sources) if source is self]
         if position is None:
             if len(positions) != 1:
-                raise ValueError(
+                raise GraphError(
                     f"{consumer.name!r} reads {self.name!r} at {len(positions)} positions; say which with position"
                 )
             position = positions[0]
         elif position not in positions:
-            raise ValueError(f"{consumer.name!r} does not read {self.name!r} at position {position}")
+            raise GraphError(f"{consumer.name!r} does not read {self.name!r} at position {position}")
 
         count = self.num_outputs
         if output_index < 0 or (count is not None and output_index >= count):
-            raise ValueError(f"{self.name!r} has no output {output_index}; it has {count if count is not None else 'any number of'}")
+            raise GraphError(f"{self.name!r} has no output {output_index}; it has {count if count is not None else 'any number of'}")
 
         expected = consumer.in_shape
         wanted = expected[position] if position < len(expected) else ANY_SHAPE
-        conflict = shape_conflict(self.output_shape(output_index), wanted)
+        produced = self.output_shape(output_index)
+        conflict = shape_conflict(produced, wanted)
         if conflict:
-            raise ValueError(f"output {output_index} of {self.name!r} cannot feed {consumer.name!r} at position {position}: {conflict}")
+            raise ShapeError(
+                f"output {output_index} of {self.name!r} cannot feed {consumer.name!r} at position {position}: {conflict}",
+                name=self.name,
+                expected=wanted,
+                actual=produced,
+            )
 
         routing = {}
         for output, edges in self.routing.items():
@@ -383,9 +394,9 @@ class RoutingNode(Node):
         output = self.output_for(consumer, position)
         produced = values[self]
         if not isinstance(produced, (tuple, list)):
-            raise ValueError(f"{self.name!r} ({self.layer.__class__.__name__}) must return a tuple of outputs")
+            raise GraphError(f"{self.name!r} ({self.layer.__class__.__name__}) must return a tuple of outputs")
         if output >= len(produced):
-            raise ValueError(
+            raise GraphError(
                 f"{self.name!r} ({self.layer.__class__.__name__}) returned {len(produced)} outputs, "
                 f"but output {output} feeds {consumer.name!r}"
             )
@@ -396,10 +407,13 @@ class RoutingNode(Node):
         parts = gradients.setdefault(self, {})
         if output in parts:
             if parts[output].shape != part.shape:
-                raise ValueError(
+                raise ShapeError(
                     f"{consumer.name!r} sent a {part.shape} gradient to output {output} of "
                     f"{self.name!r}, but another consumer already sent {parts[output].shape} -- "
-                    "every consumer of a shared output has to agree on its shape"
+                    "every consumer of a shared output has to agree on its shape",
+                    name=self.name,
+                    expected=parts[output].shape,
+                    actual=part.shape,
                 )
             parts[output] = parts[output] + part
         else:
@@ -596,7 +610,7 @@ class Network(Composite):
 
     def check_delete(self, node: Node) -> None:
         if node is self._output:
-            raise ValueError(
+            raise GraphError(
                 f"{node.name!r} is the network's output; set another output before deleting it"
             )
 
@@ -611,13 +625,13 @@ class Network(Composite):
 
         holder = next((node for node in self._nodes if node.layer is layer), None)
         if holder is not None and holder is not replacing:
-            raise ValueError(
+            raise GraphError(
                 f"{layer.__class__.__name__} already runs at node {holder.name!r}; "
                 "every node needs its own layer"
             )
 
         if strict and not sources:
-            raise ValueError(
+            raise GraphError(
                 f"{layer.__class__.__name__} needs at least one source. Pass "
                 "net.input for the first layer in a graph."
             )
@@ -629,7 +643,7 @@ class Network(Composite):
                     "Node. Use the value returned by connect(), or net.input."
                 )
             if not any(known is source for known in self._nodes):
-                raise ValueError(
+                raise GraphError(
                     f"source {source.name!r} belongs to a different network"
                 )
 
@@ -641,7 +655,7 @@ class Network(Composite):
         downstream = self.descendants(node)
         for source in sources:
             if source is node or source in downstream:
-                raise ValueError(
+                raise GraphError(
                     f"connecting {source.name!r} to {node.name!r} would form a cycle"
                 )
 
@@ -688,7 +702,7 @@ class Network(Composite):
                 if all(source in placed for source in candidate.sources):
                     break
             else:
-                raise ValueError("the graph contains a cycle")
+                raise GraphError("the graph contains a cycle")
             ordered.append(candidate)
             placed.add(candidate)
             pending.remove(candidate)
@@ -718,19 +732,19 @@ class Network(Composite):
         shapes = layer.shapes
         emitted = len(shapes["output"])
         if emitted != 1 and not layer.multi_output:
-            raise ValueError(
+            raise GraphError(
                 f"{name} declares {emitted} outputs. A node carries one value"
             )
 
         required, maximum = self.positional_counts(layer.forward)
         if given < required or (maximum is not None and given > maximum):
-            raise ValueError(
+            raise GraphError(
                 f"{name}.forward takes {required} to {maximum} inputs, got {given}"
             )
 
         declared = len(shapes["input"])
         if given > declared:
-            raise ValueError(
+            raise GraphError(
                 f"{name} was given {given} sources but declares {declared} "
                 "input shapes, so the extra ones would go unchecked. Declare "
                 "one shape per input!"
@@ -779,9 +793,12 @@ class Network(Composite):
             conflict = shape_conflict(produced, wanted)
 
             if conflict:
-                raise ValueError(
+                raise ShapeError(
                     f"{layer.__class__.__name__} cannot be fed by "
-                    f"{source.name!r} at position {position}: {conflict}"
+                    f"{source.name!r} at position {position}: {conflict}",
+                    name=source.name,
+                    expected=wanted,
+                    actual=produced,
                 )
 
     def extend(self, layers: Iterable[BasalEstimator]) -> Node:
@@ -795,7 +812,7 @@ class Network(Composite):
     @property
     def output(self) -> Node:
         if self._output is None:
-            raise ValueError("the network has no layers")
+            raise GraphError("the network has no layers")
         return self._output
 
     @output.setter
@@ -803,9 +820,9 @@ class Network(Composite):
         if not isinstance(node, Node):
             raise TypeError("the output must be a Node() returned by connect()")
         if isinstance(node, RoutingNode):
-            raise ValueError(f"{node.name!r} is a RoutingNode with several outputs; the network's output is a single value")
+            raise GraphError(f"{node.name!r} is a RoutingNode with several outputs; the network's output is a single value")
         if not any(known is node for known in self._nodes):
-            raise ValueError(f"node {node.name!r} belongs to a different network")
+            raise GraphError(f"node {node.name!r} belongs to a different network")
         self._output = node
 
     # ---------------- Passes - forward/ backward -----------------------------
@@ -848,14 +865,12 @@ class Network(Composite):
                 values[node] = node.layer.forward(*arguments, **passthrough)
             except Exception as error:
                 shapes = ", ".join(str(np.shape(argument)) for argument in arguments)
-                raise RuntimeError(
-                    f"{node.name} ({node.layer.__class__.__name__}).forward failed "
-                    f"on input shape(s) {shapes}: {error}"
-                ) from error
+                error.add_note(f"in {node.name} ({node.layer.__class__.__name__}).forward on input shape(s) {shapes}")
+                raise
             masked[node] = keeps_mask and not node.layer.consumes_mask
 
         if output not in values:
-            raise ValueError(
+            raise GraphError(
                 f"the output node {output.name!r} was not run: it, or a node it "
                 "depends on, is unwired. Reconnect it or set another output"
             )
@@ -875,14 +890,15 @@ class Network(Composite):
             try:
                 returned = node.layer.backward(incoming)
             except Exception as error:
-                raise RuntimeError(
-                    f"{node.name} ({node.layer.__class__.__name__}).backward failed "
-                    f"on gradient shape {describe_shape(incoming)}: {error}"
-                ) from error
+                place = f"{node.name} ({node.layer.__class__.__name__})"
+                if not has_forward_cache(node.layer):
+                    raise CacheError(f"{place} has no forward pass to go back through; run forward in training mode") from error
+                error.add_note(f"in {place}.backward on gradient shape {describe_shape(incoming)}")
+                raise
             parts = returned if len(node.sources) > 1 else (returned,)
 
             if len(parts) != len(node.sources):
-                raise ValueError(
+                raise GraphError(
                     f"node {node.name!r} has {len(node.sources)} sources but "
                     f"its backward returned {len(parts)} gradients"
                 )
@@ -1010,7 +1026,7 @@ class Network(Composite):
                 node.assign(output, self.node(consumer_name), position)
             wanted = sum(1 for consumer in self._nodes for source in consumer.sources if source is node)
             if sum(len(edges) for edges in node.routing.values()) != wanted:
-                raise ValueError(f"the saved routing of {name!r} does not cover every edge that reads it")
+                raise StateError(f"the saved routing of {name!r} does not cover every edge that reads it")
         self.recast(self.data_type, self.complex_data_type)
 
     # ------------------------ precision and data types --------------------------

@@ -1,159 +1,111 @@
-"""Text distortions tab: TextProcessor's masking, deletion, infilling and pairing tasks, one section per task."""
+"""Token distortions page: the damage done to text so that a model can learn by repairing it."""
 
 import html
 
 import streamlit as st
-from common import run_panel
-from polyergalio.encoders.text_encoders import DistortionTask, TextProcessor
+import text_distortions_example as distortions
+from common import intro, page_sections, run_panel, setting_row
+from page_runs import keep
+from model_view import ModelView, model_sections
+from polyergalio.encoders.text_encoders import TextProcessor
+from polyergalio.encoders.tokenizer import SentencePieceTokenizer
+from polyergalio.generators import RandomDatasetGenerator
+from polyergalio.generators.text_tasks import build_text_processor
 
 HIGHLIGHT_STYLE = "background:#ffe08a; color:#1a1a1a; padding:0.1em 0.3em; border-radius:0.35em; font-weight:600;"
+DATA_KEY = "td_data"
+DIAGRAM = [
+    ("Your sentences", "Tokenizer: text to token ids"),
+    ("Tokenizer: text to token ids", "TextProcessor: damage some tokens"),
+    ("TextProcessor: damage some tokens", "Damaged ids: what the model sees"),
+    ("TextProcessor: damage some tokens", "Target mask: where it is asked"),
+    ("Tokenizer: text to token ids", "Labels: the original ids"),
+]
+WHY = {
+    "cloze": "BERT's task. The surrounding words have to give the missing one away.",
+    "replaced_token": "ELECTRA's task. Every word is under suspicion, so every position teaches something.",
+    "span_boundary": "SpanBERT's task. A whole phrase is gone and must be rebuilt from its two edges.",
+    "token_deletion": "BART's task. Nothing marks the gap; the sentence just stops making sense there.",
+    "text_infilling": "BART's task. One mask may hide any number of tokens, even none.",
+    "next_sentence": "BERT's second task. The answer sits on the first token, which has to read both sentences.",
+}
 
-try:
-    import text_distortions_example as distortions
-except ImportError as error:
-    distortions = None
-    import_error = error
 
-TASK_NAMES = {task.value: task for task in DistortionTask}
-
-
-def run(
-    corpus: list,
-    task_names: list,
-    vocab_size: int,
-    max_length: int,
-    mask_prob: float,
-    replace_prob: float,
-    span_geometric_p: float,
-    max_span_length: int,
-    delete_prob: float,
-    infill_prob: float,
-    infill_poisson_lambda: float,
-    seed: int,
-    num_shown: int,
-) -> None:
-    """Fit a tokenizer and TextProcessor on the corpus, then stash each task's distorted lines for render() to lay out."""
-    distortions.VOCAB_SIZE = vocab_size
-    tokenizer = distortions.fit_text_tokenizer(corpus)
-    tasks = [TASK_NAMES[name] for name in task_names]
-    processor = TextProcessor(
-        tokenizer,
-        max_length=max_length,
-        tasks=tasks,
-        mask_prob=mask_prob,
-        replace_prob=replace_prob,
-        span_geometric_p=span_geometric_p,
-        max_span_length=max_span_length,
-        delete_prob=delete_prob,
-        infill_prob=infill_prob,
-        infill_poisson_lambda=infill_poisson_lambda,
-        random_seed=seed,
-    )
-    processor.fit(corpus)
-    print(f"fitted a {tokenizer.get_vocab_size()}-token vocabulary on {len(corpus)} lines")
-
+def run(corpus: list, task_names: list, vocab_size: int, max_length: int, seed: int, num_shown: int, options: dict) -> None:
+    """Fit a tokenizer and TextProcessor on the corpus, then keep each task's distorted lines for render() to lay out."""
+    data = RandomDatasetGenerator(random_seed=seed)
+    processor = build_text_processor(corpus, vocab_size, max_length, random_seed=seed, **options)
+    print(f"fitted a {processor.vocab_size}-token vocabulary on {len(corpus)} lines")
     sentences = corpus[:num_shown]
-    st.session_state["td_data"] = dict(
-        original=[distortions.original_line(processor, tokenizer, text) for text in sentences],
-        by_task={
-            task.value: [distortions.distorted_tokens(processor, tokenizer, task, text) for text in sentences]
-            for task in tasks
-        },
-    )
+    keep({DATA_KEY: dict(
+        original=distortions.original_lines(data, processor, sentences),
+        by_task={name: distortions.text_rows(data, processor, name, sentences) for name in task_names},
+    )})
 
 
-def render_highlighted(tokens: list) -> str:
-    """Inline HTML for one sentence: target-masked tokens get a highlight, everything else is plain text."""
-    pieces = [
+def highlighted(tokens: list) -> str:
+    """Inline HTML for one sentence, with what the model has to find or fill highlighted."""
+    return " ".join(
         f'<mark style="{HIGHLIGHT_STYLE}">{html.escape(piece)}</mark>' if is_target else html.escape(piece)
         for piece, is_target in tokens
-    ]
-    return " ".join(pieces)
-
-
-def show_plain_lines(lines: list) -> None:
-    """Numbered plain-text lines, no highlighting."""
-    for i, line in enumerate(lines, start=1):
-        st.markdown(f"**{i}.** {html.escape(line)}")
-
-
-def show_token_lines(rows: list) -> None:
-    """Numbered lines with target-masked tokens highlighted."""
-    for i, tokens in enumerate(rows, start=1):
-        st.markdown(f"**{i}.** {render_highlighted(tokens)}", unsafe_allow_html=True)
+    )
 
 
 def render() -> None:
-    if distortions is None:
-        st.error(f"The text distortions example needs its dependencies: {import_error}")
-        return
-
-    left, right = st.columns([1, 2])
-    with left:
-        st.write(
-            "TextProcessor builds corrupted training views of text for pretraining an encoder: masking, "
-            "replacing, deleting and infilling tokens, plus a next-sentence pairing task."
+    intro(
+        "How do you get lessons out of plain text?",
+        "Damage a sentence on purpose and ask for the repair: the text is its own answer sheet. Each way of damaging it "
+        "teaches something else, from guessing a word to noticing that one is missing.",
+        ["Highlighted tokens are what the model has to find or fill.",
+         "Token deletion highlights the position after the gap: that is where the sentence breaks.",
+         "Raise a probability until you could not solve it yourself."],
+    )
+    settings, inside, results = page_sections()
+    names = [task.value for task in distortions.TASKS]
+    with settings:
+        tasks = st.multiselect("Tasks", names, default=names, key="td_tasks")
+        row = setting_row(st)
+        num_shown = int(row.number_input("Sentences per task", 1, 10, 2, key="td_shown"))
+        options = dict(
+            mask_prob=row.slider("Mask probability", 0.0, 1.0, 0.15, 0.05, key="td_mask_prob"),
+            replace_prob=row.slider("Replace probability", 0.0, 1.0, 0.15, 0.05, key="td_replace_prob"),
+            delete_prob=row.slider("Delete probability", 0.0, 1.0, 0.15, 0.05, key="td_delete_prob"),
+            infill_prob=row.slider("Infill probability", 0.0, 1.0, 0.3, 0.05, key="td_infill_prob"),
         )
-        st.subheader("Settings")
-        tasks = st.multiselect(
-            "Tasks",
-            list(TASK_NAMES),
-            default=[task.value for task in distortions.TASKS],
-            key="td_tasks",
-        )
-        vocab_size = int(st.number_input("Vocab size", 50, 2000, distortions.VOCAB_SIZE, step=50, key="td_vocab"))
-        max_length = int(st.number_input("Max length", 8, 256, distortions.MAX_LENGTH, step=8, key="td_maxlen"))
-        num_shown = int(st.number_input("Sentences shown per task", 1, 10, distortions.NUM_SHOWN, key="td_shown"))
-        seed = int(st.number_input("Seed", 0, 9999, distortions.RANDOM_SEED, key="td_seed"))
-        st.subheader("CLOZE / SPAN_BOUNDARY / REPLACED_TOKEN")
-        mask_prob = float(st.number_input("Mask probability", 0.0, 1.0, 0.15, step=0.05, key="td_mask_prob"))
-        replace_prob = float(st.number_input("Replace probability", 0.0, 1.0, 0.15, step=0.05, key="td_replace_prob"))
-        span_geometric_p = float(st.number_input("Span geometric p", 0.05, 1.0, 0.2, step=0.05, key="td_span_p"))
-        max_span_length = int(st.number_input("Max span length", 1, 30, 10, key="td_span_len"))
-        st.subheader("TOKEN_DELETION / TEXT_INFILLING")
-        delete_prob = float(st.number_input("Delete probability", 0.0, 1.0, 0.15, step=0.05, key="td_delete_prob"))
-        infill_prob = float(st.number_input("Infill probability", 0.0, 1.0, 0.3, step=0.05, key="td_infill_prob"))
-        infill_poisson_lambda = float(
-            st.number_input("Infill span length (Poisson mean)", 0.5, 20.0, 3.0, step=0.5, key="td_infill_lambda")
-        )
-        st.subheader("Data")
+        with setting_row(st.expander("Spans and tokenizer")):
+            options.update(
+                span_geometric_p=float(st.number_input("Span geometric p", 0.05, 1.0, 0.2, step=0.05, key="td_span_p")),
+                max_span_length=int(st.number_input("Longest span", 1, 30, 10, key="td_span_len")),
+                infill_poisson_lambda=float(st.number_input("Mean infilled span", 0.5, 20.0, 3.0, step=0.5, key="td_infill_lambda")),
+            )
+            vocab_size = int(st.number_input("Vocabulary", 50, 2000, distortions.VOCAB_SIZE, step=50, key="td_vocab"))
+            max_length = int(st.number_input("Longest sequence", 8, 256, distortions.MAX_LENGTH, step=8, key="td_maxlen"))
+            seed = int(st.number_input("Seed", 0, 9999, distortions.RANDOM_SEED, key="td_seed"))
         corpus_text = st.text_area(
-            "Corpus, one sentence (or short passage) per line",
-            value="\n".join(dict.fromkeys(distortions.CORPUS)),
-            height=160,
-            key="td_corpus",
+            "Your text, one sentence per line", value="\n".join(dict.fromkeys(distortions.CORPUS)), height=160, key="td_corpus"
         )
-    if not tasks:
-        right.warning("Choose at least one task.")
-        return
-
     corpus = [line.strip() for line in corpus_text.splitlines() if line.strip()]
-    if not corpus:
-        right.warning("The corpus needs at least one line.")
+    if not tasks or not corpus:
+        results.warning("Choose at least one task and enter at least one line of text.")
         return
-
-    with right:
-        run_panel(
+    with inside:
+        model_sections(
             "td",
-            run,
-            corpus,
-            tasks,
-            vocab_size,
-            max_length,
-            mask_prob,
-            replace_prob,
-            span_geometric_p,
-            max_span_length,
-            delete_prob,
-            infill_prob,
-            infill_poisson_lambda,
-            seed,
-            num_shown,
+            {"Text to lesson": ModelView(steps=DIAGRAM)},
+            {"The text processor": build_text_processor},
+            (TextProcessor, SentencePieceTokenizer),
         )
-        if "td_data" in st.session_state:
-            data = st.session_state["td_data"]
-            st.subheader("Original")
-            show_plain_lines(data["original"])
-            for task_name, rows in data["by_task"].items():
-                with st.expander(task_name, expanded=True):
-                    show_token_lines(rows)
+    with results:
+        run_panel("td", run, corpus, tasks, vocab_size, max_length, seed, num_shown, options, label="Distort")
+        if DATA_KEY not in st.session_state:
+            return
+        data = st.session_state[DATA_KEY]
+        st.markdown("##### Original")
+        for line in data["original"]:
+            st.markdown(html.escape(line))
+        for name, rows in data["by_task"].items():
+            with st.container(border=True):
+                st.markdown(f"##### {name}: {distortions.QUESTIONS[distortions.TextTask(name)]}")
+                st.caption(WHY[name])
+                for tokens in rows:
+                    st.markdown(highlighted(tokens), unsafe_allow_html=True)

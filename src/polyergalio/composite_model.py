@@ -5,11 +5,13 @@ A Composite orders its nodes and saves them by name, nesting each component's ow
 Serializable family of its own (NeuralNetwork, UniversalPipeline) and does not share the concerns of the components it
 holds.
 """
+
 import inspect
 from abc import ABC, abstractmethod
 from typing import Optional
 
 from polyergalio.base_model import Serializable
+from polyergalio.validation import GraphError
 
 
 class CompositeNode:
@@ -69,7 +71,9 @@ class Composite(Serializable, ABC):
         for node in self._nodes:
             if node.name == name:
                 return node
-        raise KeyError(f"no node named {name!r}. Known nodes: {[node.name for node in self._nodes]}")
+        raise KeyError(
+            f"no node named {name!r}. Known nodes: {[node.name for node in self._nodes]}"
+        )
 
     def __getitem__(self, name: str):
         return self.node(name).component
@@ -82,7 +86,9 @@ class Composite(Serializable, ABC):
 
     def edges(self) -> list[tuple[str, str]]:
         """every (source, node) name pair"""
-        return [(source, node.name) for node in self._nodes for source in node.source_names]
+        return [
+            (source, node.name) for node in self._nodes for source in node.source_names
+        ]
 
     def auto_name(self, component) -> str:
         """class name with the first free counter"""
@@ -96,7 +102,9 @@ class Composite(Serializable, ABC):
     def default_name(self, component, sources: tuple) -> str:
         return self.auto_name(component)
 
-    def connect(self, component, *sources, name: Optional[str] = None, strict: bool = True) -> CompositeNode:
+    def connect(
+        self, component, *sources, name: Optional[str] = None, strict: bool = True
+    ) -> CompositeNode:
         """
         Place a component in the container, fed by the given sources, and
         return its node.
@@ -112,13 +120,15 @@ class Composite(Serializable, ABC):
         self.check_connection(component, sources, strict=strict)
         label = name or self.default_name(component, sources)
         if any(node.name == label for node in self._nodes):
-            raise ValueError(f"node name {label!r} is already taken")
+            raise GraphError(f"node name {label!r} is already taken")
         node = self.make_node(label, component, tuple(sources))
         self._nodes.append(node)
         self.after_connect(node)
         return node
 
-    def reconnect(self, node, upstream_edge=None, downstream_edge=None) -> CompositeNode:
+    def reconnect(
+        self, node, upstream_edge=None, downstream_edge=None
+    ) -> CompositeNode:
         """
         Place an existing node between an upstream and a downstream node, with
         the checks connect() makes. All or nothing.
@@ -137,13 +147,19 @@ class Composite(Serializable, ABC):
         saved = self.snapshot()
         try:
             if upstream_edge is not None:
-                upstream = upstream_edge if isinstance(upstream_edge, (tuple, list)) else (upstream_edge,)
+                upstream = (
+                    upstream_edge
+                    if isinstance(upstream_edge, (tuple, list))
+                    else (upstream_edge,)
+                )
                 self.set_sources(node, self.resolve_sources(upstream), strict=True)
             if downstream_edge is not None:
                 reader = self.resolve_node(downstream_edge)
                 sources = list(reader.sources)
                 for position, existing in enumerate(sources):
-                    if any(existing is feed or existing == feed for feed in node.sources):
+                    if any(
+                        existing is feed or existing == feed for feed in node.sources
+                    ):
                         sources[position] = node
                         break
                 else:
@@ -175,13 +191,17 @@ class Composite(Serializable, ABC):
                         del remaining[position]
                         break
                 else:
-                    raise ValueError(f"{source!r} is not a source of {node.name!r}")
+                    raise GraphError(f"{source!r} is not a source of {node.name!r}")
             return self.set_sources(node, tuple(remaining), strict=False)
 
         saved = self.snapshot()
         try:
             for consumer in self.consumers_of(node):
-                self.set_sources(consumer, tuple(source for source in consumer.sources if source is not node), strict=False)
+                self.set_sources(
+                    consumer,
+                    tuple(source for source in consumer.sources if source is not node),
+                    strict=False,
+                )
             return self.set_sources(node, (), strict=False)
         except Exception:
             self.restore(saved)
@@ -189,7 +209,11 @@ class Composite(Serializable, ABC):
 
     def consumers_of(self, node: CompositeNode) -> list[CompositeNode]:
         """the nodes that read this node, in order"""
-        return [member for member in self._nodes if any(source is node for source in member.sources)]
+        return [
+            member
+            for member in self._nodes
+            if any(source is node for source in member.sources)
+        ]
 
     def delete(self, node):
         """
@@ -206,10 +230,10 @@ class Composite(Serializable, ABC):
         """
         node = self.resolve_node(node)
         if node.is_source:
-            raise ValueError(f"{node.name!r} is a source node and cannot be deleted")
+            raise GraphError(f"{node.name!r} is a source node and cannot be deleted")
         readers = [consumer.name for consumer in self.consumers_of(node)]
         if node.sources or readers:
-            raise ValueError(
+            raise GraphError(
                 f"{node.name!r} is still connected (reads from {node.source_names}, "
                 f"read by {readers}); disconnect it first"
             )
@@ -229,7 +253,7 @@ class Composite(Serializable, ABC):
         """
         node = self.resolve_node(node)
         if node.is_source:
-            raise ValueError(f"{node.name!r} is a source node and takes no inputs")
+            raise GraphError(f"{node.name!r} is a source node and takes no inputs")
         sources = tuple(sources)
         self.check_connection(node.component, sources, strict=strict, replacing=node)
         self.check_rewire(node, sources)
@@ -247,12 +271,17 @@ class Composite(Serializable, ABC):
         if isinstance(node, str):
             return self.node(node)
         if not any(known is node for known in self._nodes):
-            raise ValueError(f"node {getattr(node, 'name', node)!r} belongs to a different {self.__class__.__name__}")
+            raise GraphError(
+                f"node {getattr(node, 'name', node)!r} belongs to a different {self.__class__.__name__}"
+            )
         return node
 
     def resolve_sources(self, sources: tuple) -> tuple:
         """sources given as labels turned into what connect() takes; anything else unchanged"""
-        return tuple(self.resolve_source(source) if isinstance(source, str) else source for source in sources)
+        return tuple(
+            self.resolve_source(source) if isinstance(source, str) else source
+            for source in sources
+        )
 
     def snapshot(self) -> tuple:
         """the node order and every node's fields, for restore()"""
@@ -273,11 +302,16 @@ class Composite(Serializable, ABC):
         positional = [
             parameter
             for parameter in parameters
-            if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+            if parameter.kind
+            in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
             and parameter.name != "self"
         ]
-        required = sum(1 for parameter in positional if parameter.default is parameter.empty)
-        variadic = any(parameter.kind == parameter.VAR_POSITIONAL for parameter in parameters)
+        required = sum(
+            1 for parameter in positional if parameter.default is parameter.empty
+        )
+        variadic = any(
+            parameter.kind == parameter.VAR_POSITIONAL for parameter in parameters
+        )
         return required, None if variadic else len(positional)
 
     @abstractmethod
@@ -299,10 +333,14 @@ class Composite(Serializable, ABC):
     @property
     def active_nodes(self) -> list[CompositeNode]:
         """the wired, non-source nodes in order: the ones that run"""
-        return [node for node in self._nodes if not node.is_source and self.is_wired(node)]
+        return [
+            node for node in self._nodes if not node.is_source and self.is_wired(node)
+        ]
 
     @abstractmethod
-    def check_connection(self, component, sources: tuple, strict: bool = True, replacing=None) -> None:
+    def check_connection(
+        self, component, sources: tuple, strict: bool = True, replacing=None
+    ) -> None:
         """
         raise if this component cannot take these sources
 
@@ -350,7 +388,9 @@ class Composite(Serializable, ABC):
         lines = [f"{self.name}: {len(self)} nodes"]
         for node in self._nodes:
             if not node.is_source:
-                lines.append(f"  {node.name}  <- {', '.join(str(name) for name in node.source_names)}")
+                lines.append(
+                    f"  {node.name}  <- {', '.join(str(name) for name in node.source_names)}"
+                )
         return "\n".join(lines)
 
     def get_config(self) -> dict:
@@ -359,14 +399,19 @@ class Composite(Serializable, ABC):
     def get_state(self) -> dict:
         """Every node keyed by name: its source names and its component's serialized payload, plus extra_state()."""
         nodes = {
-            node.name: {"sources": node.source_names, "component": node.component.serialize()}
+            node.name: {
+                "sources": node.source_names,
+                "component": node.component.serialize(),
+            }
             for node in self._nodes
             if not node.is_source
         }
         return {"nodes": nodes, **self.extra_state()}
 
     def set_state(self, state: dict) -> None:
-        raise NotImplementedError("a composite is restored by rebuild(), which reconnects every node")
+        raise NotImplementedError(
+            "a composite is restored by rebuild(), which reconnects every node"
+        )
 
     @classmethod
     def rebuild(cls, config: dict, state: dict):
@@ -374,7 +419,9 @@ class Composite(Serializable, ABC):
         composite = cls(**config)
         for name, entry in state["nodes"].items():
             component = cls.component_family.deserialize(entry["component"])
-            sources = tuple(composite.resolve_source(source) for source in entry["sources"])
+            sources = tuple(
+                composite.resolve_source(source) for source in entry["sources"]
+            )
             wired = len(sources) >= composite.required_sources(component)
             composite.connect(component, *sources, name=name, strict=wired)
         composite.restore_extras(state)

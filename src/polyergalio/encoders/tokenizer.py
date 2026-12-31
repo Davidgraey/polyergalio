@@ -446,7 +446,7 @@ class TokenSequenceBuilder:
     def build_decision_batch(self, samples: List[dict], max_length: Optional[int] = None) -> Dict[str, "np.ndarray"]:
         """
         Single entry point: raw decision samples in, everything the encoder
-        and DecisionHead need to run on them out. Lays out and tokenizes
+        and DecisionBlock need to run on them out. Lays out and tokenizes
         every sample with build_decision_row, then pads to a common sequence
         length and option count.
 
@@ -460,7 +460,7 @@ class TokenSequenceBuilder:
         -------
         dict with token_ids (batch, sequence_length), mask (batch,
             sequence_length) -- the encoder's attention mask --, marker_pos,
-            marker_end and token_mask (batch, options) for DecisionHead,
+            marker_end and token_mask (batch, options) for DecisionBlock,
             decisiontypes (batch,), and answers (batch,) when every sample
             has an "answer"
         """

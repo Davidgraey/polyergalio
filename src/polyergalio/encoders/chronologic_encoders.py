@@ -16,7 +16,7 @@ from polyergalio.encoders.encoder_utils import (
     convert_timestamp,
     localize_timestamp,
 )
-from polyergalio.encoders.encoders import Processor
+from polyergalio.encoders.encoder_types import Processor
 
 
 # ------------------------- Time Processors -------------------------
