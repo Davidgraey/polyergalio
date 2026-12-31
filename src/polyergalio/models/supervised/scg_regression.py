@@ -37,7 +37,7 @@ class GradientDescent(FittedModel):
     def __init__(
         self,
         task: str | ClassificationTask = "regression",
-        divisi: int = 3,
+        divisi: int = 2,
         reg_lambda: float = 0.1,
         reg_alpha: float = 0.5,
         use_elastic_reg: bool = False,
@@ -49,7 +49,7 @@ class GradientDescent(FittedModel):
         task : Union[str, constants.ClassificationTask]
         divisi : int the divisor to slow down learning rate - higher = slower
         reg_lambda : float  overall regularization strength
-        reg_alpha : float balance between lasso L1 (0.0) ridge L2 (1.0)
+        reg_alpha : float balance between ridge L2 (0.0) and lasso L1 (1.0)
         use_elastic_reg : bool enable elastic regularization
         """
         super().__init__(seed=42)
@@ -57,11 +57,11 @@ class GradientDescent(FittedModel):
         self.early_termination = early_termination
 
         # hyperparameters for elasticnet regularization
-        self.divisi = divisi
+        self.divisi = divisi # 2
         self.use_elastic_reg = use_elastic_reg
         self.reg_lambda: float = reg_lambda  # overall regularization strength
         self.reg_alpha: float = (
-            reg_alpha  # balance between lasso L1 (0.0) ridge L2 (1.0)
+            reg_alpha  # balance between ridge L2 (0.0) and lasso L1 (1.0)
         )
 
         self.weights = None
@@ -228,6 +228,8 @@ class GradientDescent(FittedModel):
             r = r_new.copy()
             grad = grad_new.copy()
             mu = grad.T @ grad
+            if mu < EPSILON**2:
+                break
 
             if success:
                 success = False
@@ -283,11 +285,12 @@ class GradientDescent(FittedModel):
                     lamb = max(0.5 * lamb, LAMBDA_MIN)
             else:
                 lamb_ = lamb
+                self.weights = vector.copy().reshape(self._weight_shape)
 
             if comparison < 0.25:
                 lamb = min(4 * lamb, LAMBDA_MAX)
 
-        return vector_new.reshape(self._weight_shape)
+        return vector.reshape(self._weight_shape)
 
     def fit(
         self,
@@ -338,6 +341,9 @@ class GradientDescent(FittedModel):
                 scg_weights = self.scaled_conjugate_gradient(xs, ys, iterations // 2)
                 self.weights = (W + scg_weights) / (self.divisi)
 
+            elif self.use_elastic_reg:
+                self.weights = self.proximal_descent(xs, ys, iterations)
+
             else:
                 # standard gradient descent approach ---------
                 delta_ws, prediction = self._calculate_gradients(xs, ys)
@@ -350,9 +356,6 @@ class GradientDescent(FittedModel):
                 continue
             if self.early_termination:
                 loss_delta = np.array(errors[-min(i, 5) :]) - epoch_loss
-                loss_new = np.mean(self.calculate_loss(xs, ys))
-                if (np.mean(loss_delta) < 0.01) or ((epoch_loss - loss_new) >= 0):
-                    self.divisi += 1
 
                 if np.sum(loss_delta < 0) > 10:
                     print(f"early termination at {i} with error {epoch_loss}")
@@ -392,38 +395,68 @@ class GradientDescent(FittedModel):
 
         return logit
 
+    def data_gradient(self, x_data: NDArray, y_data: NDArray) -> tuple[NDArray, NDArray]:
+        """Gradient of the unregularized loss, and the prediction"""
+        prediction = self.func["activation"](self.forward(x_data))
+        delta_grad = self.func["loss_derivative"](
+            targets=y_data, prediction=prediction, task=self.task
+        )
+        if self.task == "regression":
+            delta_grad = delta_grad / delta_grad.shape[0]
+
+        return x_data.T @ delta_grad, prediction
+
     def _calculate_gradients(
         self, x_data: NDArray, y_data: NDArray
     ) -> tuple[NDArray, NDArray]:
         """calculate gradients for weight updates"""
-        logits = self.forward(x_data)
-        prediction = self.func["activation"](logits)
-        delta_grad = self.func["loss_derivative"](
-            targets=y_data, prediction=prediction, task=self.task
-        )
-
+        gradient, prediction = self.data_gradient(x_data, y_data)
         if self.use_elastic_reg:
-            reg_gradient = self.elasticnet_grad()
-            gradient = (x_data.T @ (delta_grad)) + reg_gradient
-        else:
-            gradient = x_data.T @ (delta_grad)
+            gradient = gradient + self.elasticnet_grad(gradient)
 
         return gradient, prediction
 
+    def proximal_descent(self, x_data: NDArray, y_data: NDArray, iterations: int) -> NDArray:
+        """
+        Gradient steps on the loss and ridge penalty, each followed by the lasso soft threshold,
+        which sets weak coefficients to exactly zero
+
+        Returns
+        -------
+        updated weights
+        """
+        curvature = {"regression": 1.0, ClassificationTask.MULTINOMIAL: 0.5}.get(self.task, 0.25)
+        ridge = self.reg_lambda * (1 - self.reg_alpha)
+        largest_eigenvalue = np.linalg.norm(x_data, ord=2) ** 2 / x_data.shape[0]
+        step = 1 / (curvature * largest_eigenvalue + ridge)
+        threshold = step * self.reg_lambda * self.reg_alpha
+
+        for _ in range(iterations):
+            gradient, _ = self.data_gradient(x_data, y_data)
+            gradient[1:] += ridge * self.weights[1:]
+            weights = self.weights - step * gradient
+            weights[1:] = np.sign(weights[1:]) * np.maximum(np.abs(weights[1:]) - threshold, 0)
+            self.weights = weights
+
+        return self.weights
+
     def calculate_loss(self, xs: NDArray, ys: NDArray) -> float:
-        """calculate loss for current weights and inputs"""
+        """Mean loss per sample, summed over outputs; half the squared error for regression"""
         logits = self.forward(xs)
         if self.use_elastic_reg:
             regularization_loss = self.elasticnet_loss()
         else:
             regularization_loss = 0
 
-        return (
-            self.func["loss"](
-                prediction=logits, targets=ys, task=self.task, reduction="mean"
-            )
-            + regularization_loss
+        loss = self.func["loss"](
+            prediction=logits, targets=ys, task=self.task, reduction="mean"
         )
+        if self.task == "regression":
+            loss = loss * ys.shape[-1] / 2
+        elif self.task != ClassificationTask.MULTINOMIAL:
+            loss = loss * ys.shape[-1]
+
+        return loss + regularization_loss
 
     def predict(self, x_data: NDArray) -> NDArray:
         """forward pass, with final activation in place and the unstandardization (if we have a regression task)"""
@@ -438,20 +471,25 @@ class GradientDescent(FittedModel):
         return self.func["activation"](prediction)
 
     def elasticnet_loss(self) -> NDArray:
-        """implementing elasticnet factor on loss"""
-        lasso_penalty = np.sum(np.abs(self.weights))
-        ridge_penalty = np.sum(self.weights**2)
+        """lambda * (alpha * |w| + (1 - alpha) / 2 * w^2), leaving the intercept unpenalized"""
+        coefficients = self.weights[1:]
+        lasso_penalty = np.sum(np.abs(coefficients))
+        ridge_penalty = np.sum(coefficients**2) / 2
         reg_loss = self.reg_lambda * (
             (self.reg_alpha * lasso_penalty) + ((1 - self.reg_alpha) * ridge_penalty)
         )
         return reg_loss
 
-    def elasticnet_grad(self) -> NDArray:
-        """implementing elasticnet factor on gradients"""
-        reg_grad = self.reg_lambda * (
-            (self.reg_alpha * np.sign(self.weights))
-            + ((1 - self.reg_alpha) * 2 * self.weights)
+    def elasticnet_grad(self, data_gradient: NDArray) -> NDArray:
+        """Penalty gradient; at zero the lasso part cancels as much of data_gradient as its strength allows"""
+        lasso = self.reg_lambda * self.reg_alpha
+        ridge = self.reg_lambda * (1 - self.reg_alpha)
+        reg_grad = ridge * self.weights + np.where(
+            self.weights == 0,
+            -np.clip(data_gradient, -lasso, lasso),
+            lasso * np.sign(self.weights),
         )
+        reg_grad[0] = 0
         return reg_grad
 
     def get_residuals(self):

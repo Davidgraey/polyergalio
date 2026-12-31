@@ -7,6 +7,7 @@ from numpy.typing import NDArray
 from polyergalio.base_model import BasalEstimator
 from polyergalio.models.activations import sigmoid
 from polyergalio.models.constants import EPSILON
+from polyergalio.validation import check_fitted
 
 
 class CalibrationType(Enum):
@@ -101,8 +102,7 @@ class ProbCalibration(BasalEstimator):
         -------
         calibrated : adusted / calibrated values
         """
-        if not self.fitted:
-            raise RuntimeError("Model has not been fitted. Call fit() first.")
+        check_fitted(self)
 
         logits = np.asarray(logits)
 
@@ -294,7 +294,7 @@ class ProbCalibration(BasalEstimator):
     def _fit_isotonic(self,
                       logits: NDArray,
                       labels: NDArray,
-                      ) -> ProbCalibration:
+                      ) -> "ProbCalibration":
         """
         Fit isotonic regression using the Pool Adjacent Violators Algorithm (PAVA)
 
@@ -376,7 +376,7 @@ class ProbCalibration(BasalEstimator):
     def _fit_monotone_spline(self,
                              scores: NDArray,
                              labels: NDArray
-                             ) -> ProbCalibration:
+                             ) -> "ProbCalibration":
         """
         Fit a monotonic, cubic Hermite spline (Fritsch-Carlson)
 

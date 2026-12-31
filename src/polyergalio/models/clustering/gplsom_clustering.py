@@ -12,6 +12,8 @@ from polyergalio.visuals.cluster_visuals import (
     plot_som_2d,
     plot_structure_growth,
 )
+from polyergalio.models.prototype_structure import GrowthLimits, ready_to_restructure, restructure_lattice
+from polyergalio.models.validation import check_range
 
 
 class GPLSOM(PLSOM):
@@ -40,7 +42,7 @@ class GPLSOM(PLSOM):
 
     state_names = (
         "network_shape", "height", "width", "n_neurons",
-        "growth_threshold", "last_structural_epoch", "structure_trace",
+        "growth_threshold", "last_structural_epoch", "structure_trace", "start_shape",
     )
 
     def __init__(
@@ -67,12 +69,13 @@ class GPLSOM(PLSOM):
         min_shape: tuple[int, int] = (2, 2),
         max_neurons: Optional[int] = None,
         settle_epochs: int = 3,
+        decay_rate: float = 1.0,
     ):
         """
         Parameters
         ----------
         width, height, input_dim, theta_min, theta_max, lock_seed, distance, verbose, hit_decay, r_decay,
-        validation_fraction, patience, min_delta, restore_best, freeze_fraction, filter_dead_neurons : PLSOM parameters
+        validation_fraction, patience, min_delta, restore_best, freeze_fraction, filter_dead_neurons, decay_rate : PLSOM parameters
             from the parent class
 
         spread_factor : GSOM spread factor in (0, 1). Increasing this LOWERS the threshold for growth and yields a
@@ -85,6 +88,14 @@ class GPLSOM(PLSOM):
         max_neurons : ceiling on total neurons. Defaults to four times the starting count
         settle_epochs : epochs to wait between structural changes, so the map can converge before it is measured again
         """
+        check_range("spread_factor", spread_factor, 0.0, 1.0, include_low=False, include_high=False)
+        self.spread_factor = spread_factor
+        self.growth_anneal = growth_anneal
+        self.prune_ratio = prune_ratio
+        self.min_shape = min_shape
+        self.max_neurons = max_neurons if max_neurons else 4 * width * height
+        self.settle_epochs = settle_epochs
+
         super().__init__(
             width=width,
             height=height,
@@ -102,273 +113,47 @@ class GPLSOM(PLSOM):
             restore_best=restore_best,
             freeze_fraction=freeze_fraction,
             filter_dead_neurons=filter_dead_neurons,
+            decay_rate=decay_rate,
         )
 
-        assert 0.0 < spread_factor < 1.0, "spread_factor must be in (0, 1)"
-
-        self.spread_factor = spread_factor
-        self.growth_threshold = -input_dim * np.log(spread_factor)
-        self.growth_anneal = growth_anneal
-        self.prune_ratio = prune_ratio
-        self.min_shape = min_shape
-        self.max_neurons = max_neurons if max_neurons else 4 * self.n_neurons
-        self.settle_epochs = settle_epochs
-
-        self.last_structural_epoch = -settle_epochs
+    def reset_neurons(self) -> None:
+        """As PLSOM, with the starting growth threshold and no structural changes on record."""
+        super().reset_neurons()
+        self.growth_threshold = -self.input_dim * np.log(self.spread_factor)
+        self.last_structural_epoch = -self.settle_epochs
         self.structure_trace: list[tuple[int, str, int, int]] = []
 
-    # -------------    the grow / prune decision    --------------------
+    # -------------    structural changes    ---------------------------
     # ------------------------------------------------------------------
     def set_state(self, state: dict) -> None:
         """Restore the saved map, then rebuild the lattice distances for its shape."""
         super().set_state(state)
-        self.grid_distances = self.build_grid()
+        self.adopt_shape(self.network_shape)
 
     def after_epoch(self, step: int) -> None:
         """
-        At most one structural change per epoch, growth taking precedence, then prune, then a dead-unit reinit
+        At most one structural change per epoch, see restructure_lattice
 
         Structural changes are disabled entirely once structure_frozen is set (see PLSOM.fit)
         """
-        if self.weights is None:
-            return
-        if self.structure_frozen:
-            return
-        if step - self.last_structural_epoch < self.settle_epochs:
+        if self.weights is None or not ready_to_restructure(
+            step, self.last_structural_epoch, self.settle_epochs, self.structure_frozen
+        ):
             return
 
-        if self.mean_neuron_error().max() > self.growth_threshold:
-            axis, position, edge = self.pick_growth_site()
-            if self.growth_fits(axis):
-                self.grow_line(axis, position, edge)
-                self.structure_trace.append((step, "grow", *self.network_shape))
-                self.last_structural_epoch = step
-                return
-
-        candidate = self.pick_prune_site()
-        if candidate is not None:
-            self.prune_line(*candidate)
-            self.structure_trace.append((step, "prune", *self.network_shape))
-            self.last_structural_epoch = step
+        limits = GrowthLimits(self.growth_threshold, self.prune_ratio, self.max_neurons, self.THETAMIN)
+        change = restructure_lattice(self.records(), self.network_shape, limits, self.min_shape, self.RNG)
+        if change is None:
             return
 
-        dead = self.pick_dead_site()
-        if dead is not None:
-            self.reinit_line(*dead)
-            self.structure_trace.append((step, "reinit", *self.network_shape))
-            self.last_structural_epoch = step
+        self.adopt(change.records)
+        self.adopt_shape(change.shape)
+        self.structure_trace.append((step, change.event.value, *self.network_shape))
+        self.last_structural_epoch = step
 
     def decay_structure_thresholds(self) -> None:
         """make growth progressively harder to trigger as training proceeds"""
         self.growth_threshold *= self.growth_anneal
-
-    def growth_fits(self, axis: int) -> bool:
-        """
-        check if a new line along this axis stays inside the neuron budget. The check has to be made against the
-        post-growth count, since a line adds a whole row or column at once rather than a single neuron
-        """
-        addition = self.network_shape[1 - axis]
-        return self.n_neurons + addition <= self.max_neurons
-
-    def pick_growth_site(self) -> tuple[int, int, bool]:
-        """
-        Find the worst neuron and decide where its new line goes
-
-        Returns
-        -------
-        (axis, position, edge): axis 0 inserts a row and 1 a column, position
-        is the insertion index, and edge marks an outward extension rather than
-        an interior split.
-        """
-        rows, cols = self.network_shape
-        row, col = self._idx_to_grid(int(np.argmax(self.mean_neuron_error())))
-
-        # grow along whichever axis the neuron sits further out on, so a neuron stranded against an edge extends the
-        # map that way. The offsets are normalised by each axis's extent, otherwise the longer axis keeps
-        # winning and the lattice is pulled into a localized area.
-        row_offset = abs(row - (rows - 1) / 2) / max(rows - 1, 1)
-        col_offset = abs(col - (cols - 1) / 2) / max(cols - 1, 1)
-        axis = 0 if row_offset >= col_offset else 1
-
-        index, extent = (row, rows) if axis == 0 else (col, cols)
-
-        if index == 0:
-            return axis, 0, True
-        if index == extent - 1:
-            return axis, extent, True
-
-        return axis, index + 1, False
-
-    def pick_prune_site(self) -> Optional[tuple[int, int]]:
-        """
-        The coldest row or column, when it is cold enough to be worth dropping
-        """
-        candidates = []
-        for axis in (0, 1):
-            if self.network_shape[axis] <= self.min_shape[axis]:
-                continue
-
-            line_hits = self.hit_map.reshape(self.network_shape).sum(axis=1 - axis)
-            average = line_hits.mean()
-            if average <= 0:
-                continue
-
-            position = int(np.argmin(line_hits))
-            if line_hits[position] < self.prune_ratio * average:
-                candidates.append((float(line_hits[position]), axis, position))
-
-        if not candidates:
-            return None
-
-        _, axis, position = min(candidates)
-        return axis, position
-
-    def pick_dead_site(self) -> Optional[tuple[int, int]]:
-        """
-        A row or column cold enough that pick_prune_site would drop it, but blocked by min_shape
-        """
-        candidates = []
-        for axis in (0, 1):
-            if self.network_shape[axis] > self.min_shape[axis]:
-                continue
-
-            line_hits = self.hit_map.reshape(self.network_shape).sum(axis=1 - axis)
-            average = line_hits.mean()
-            if average <= 0:
-                continue
-
-            position = int(np.argmin(line_hits))
-            if line_hits[position] < self.prune_ratio * average:
-                candidates.append((float(line_hits[position]), axis, position))
-
-        if not candidates:
-            return None
-
-        _, axis, position = min(candidates)
-        return axis, position
-
-    # -------------    the structural operations    --------------------
-    # ------------------------------------------------------------------
-    def weight_grid(self) -> NDArray:
-        """weights as (rows, cols, dims), which is how the lattice reads"""
-        return self.weights.reshape(*self.network_shape, self.N_DIMS)
-
-    def new_line(self, axis: int, position: int, edge: bool) -> NDArray:
-        """
-        roll weights for the line about to be inserted. Interior lines interpolate between the neighbors they separate,
-        edge lines extrapolate outward from the lines behind them
-        """
-        lines = np.moveaxis(self.weight_grid(), axis, 0)
-
-        if not edge:
-            return 0.5 * (lines[position - 1] + lines[position])
-
-        if position == 0:
-            return 2 * lines[0] - lines[1]
-        return 2 * lines[-1] - lines[-2]
-
-    def grow_line(self, axis: int, position: int, edge: bool) -> None:
-        """insert a row (axis 0) or column (axis 1) at position"""
-        addition = self.new_line(axis, position, edge)
-        grid = np.insert(self.weight_grid(), position, addition, axis=axis)
-
-        self.network_shape[axis] += 1
-        self.resync(grid, axis, position, inserted=True)
-
-    def prune_line(self, axis: int, position: int) -> None:
-        """drop a row (axis 0) or column (axis 1)"""
-        grid = np.delete(self.weight_grid(), position, axis=axis)
-
-        self.network_shape[axis] -= 1
-        self.resync(grid, axis, position, inserted=False)
-
-    def resync(self, grid: NDArray, axis: int, position: int, inserted: bool) -> None:
-        """
-        Return the map to a consistent state after a structural change: weights flattened, lattice distances rebuilt,
-        per-neuron records resized, and the PLSOM radius reset
-        """
-        rows, cols = self.network_shape
-        self.height, self.width = rows, cols
-        self.n_neurons = rows * cols
-        self.weights = grid.reshape(self.n_neurons, self.N_DIMS)
-        self.grid_distances = self.build_grid()
-
-        # a new line inherits its neighbours' activity, otherwise it is the coldest line in the map
-        self.hit_map = self.resize_record(
-            self.hit_map, axis, position, inserted, fill="neighbour_mean"
-        )
-        # error, by contrast, starts at zero so the new line does not itself look like it needs splitting
-        self.neuron_error = self.resize_record(
-            self.neuron_error, axis, position, inserted, fill="zero"
-        )
-
-        if inserted:
-            # halve the records either side of a split so the same neuron does not immediately trigger the next growth
-            lines = np.moveaxis(self.neuron_error.reshape(rows, cols), axis, 0)
-            for neighbour in (position - 1, position + 1):
-                if 0 <= neighbour < lines.shape[0]:
-                    lines[neighbour] *= 0.5
-
-        # changing the neuron count changes the scale of BMU distances, so the running maximum driving epsilon has to
-        # re-establish itself
-        self.error_scale = 0
-
-    def resize_record(
-        self,
-        record: NDArray,
-        axis: int,
-        position: int,
-        inserted: bool,
-        fill: str = "zero",
-    ) -> NDArray:
-        """
-        Insert a line into, or delete a line from, a per-neuron record so it stays aligned with the lattice.
-            network_shape is already updated.
-        `fill` picks what an inserted line starts at: "zero", or "neighbour_mean" to average adjacent lines
-        """
-        rows, cols = self.network_shape
-        was = [rows, cols]
-        was[axis] += -1 if inserted else 1
-
-        grid = record.reshape(was[0], was[1])
-
-        if not inserted:
-            return np.delete(grid, position, axis=axis).reshape(-1)
-
-        lines = np.moveaxis(grid, axis, 0)
-        if fill == "neighbour_mean":
-            neighbours = [
-                lines[i] for i in (position - 1, position) if 0 <= i < lines.shape[0]
-            ]
-            addition = np.mean(neighbours, axis=0)
-        else:
-            addition = np.zeros(lines.shape[1])
-
-        return np.insert(grid, position, addition, axis=axis).reshape(-1)
-
-    def reinit_line(self, axis: int, position: int) -> None:
-        """
-        Reinitialize a row/column stuck at the size floor: relocate it next to the line with the worst mean error
-            instead of leaving it unused, and clear its hit/error record
-        """
-        errors = self.mean_neuron_error().reshape(self.network_shape)
-        lines_error = np.moveaxis(errors, axis, 0)
-        worst = int(np.argmax(lines_error.sum(axis=1)))
-
-        grid = self.weight_grid()
-        lines = np.moveaxis(grid, axis, 0)
-        lines[position] = lines[worst] + self.RNG.uniform(
-            -self.THETAMIN, self.THETAMIN, size=lines[position].shape
-        )
-        self.weights = grid.reshape(self.n_neurons, self.N_DIMS)
-
-        hit_grid = np.moveaxis(self.hit_map.reshape(self.network_shape), axis, 0)
-        hit_grid[position] = 0.0
-
-        error_grid = np.moveaxis(self.neuron_error.reshape(self.network_shape), axis, 0)
-        error_grid[position] = 0.0
-
-        self.error_scale = 0
 
     def predict(self, x: NDArray, n_clusters: int, verbose: bool = False) -> NDArray:
         """

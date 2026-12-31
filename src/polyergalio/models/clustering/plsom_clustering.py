@@ -7,6 +7,9 @@ import numpy as np
 from polyergalio.models.clustering.centroid_network import CentroidNeuralNetwork
 from polyergalio.fitted_model import FittedModel
 from polyergalio.visuals.cluster_visuals import plot_clusters, plot_convergence, plot_hit_map, plot_som_2d
+from polyergalio.models.prototype_structure import PrototypeRecords, lattice_distances, mean_error
+from polyergalio.models.validation import check_range
+from polyergalio.utilities import update_running_standardize
 from numpy.typing import NDArray
 
 DISTANCE_DICT = {
@@ -31,7 +34,7 @@ class PLSOM(FittedModel):
     """
 
     parameter_names = ("weights",)
-    state_names = ("hit_map", "neuron_error", "THETAMAX", "error_scale", "q_error_trace", "epsilon_trace")
+    state_names = ("hit_map", "neuron_error", "THETAMAX", "error_scale", "q_error_trace", "epsilon_trace", "epoch")
 
     def __init__(
         self,
@@ -51,6 +54,7 @@ class PLSOM(FittedModel):
         restore_best: bool = True,
         freeze_fraction: float = 0.15,
         filter_dead_neurons: bool = True,
+        decay_rate: float = 1.0,
     ):
         """
         Create the Self Organizing Map  - rectangular / square grids
@@ -80,63 +84,80 @@ class PLSOM(FittedModel):
             (grow/prune/reinit) are disabled so a late-inserted neuron still gets real training time before the run
             ends. Has no effect on a fixed-lattice PLSOM, only on growing subclasses.
         filter_dead_neurons : cluster only the neurons that win at least one of the samples passed to predict
+        decay_rate : weight the running mean and standard deviation keep at each incremental_fit: 1.0 counts every
+            sample equally, below 1 older batches fade. It does not protect the neurons, which follow recent data
         """
         super().__init__(seed=lock_seed, input_dimension=input_dim, output_dimension=width * height)
 
-        self.width = width
-        self.height = height
-        self.weights = None
-
+        self.start_shape = (height, width)
         self.N_DIMS = input_dim
         self.VERBOSE = True
-
-        # variables that will need to be updated as we grow / shrink
-        self.network_shape = [height, width]
-        self.n_neurons = height * width
-        self.grid_distances = self.build_grid()
-
-        self.hit_decay = hit_decay
-        self.filter_dead_neurons = filter_dead_neurons
-        self.hit_map = np.zeros(shape=self.n_neurons)
-        self.neuron_error = np.zeros(shape=self.n_neurons)
         self.verbose = verbose
 
         # "grid" judges neighborhood by lattice position (see calc_neighborhood); a subclass with no lattice (e.g. a
         # distance-only grower) sets this to "dist" to judge it by distance between neurons' weight vectors instead
         self.neighborhood_method = "grid"
 
-        # Constants
         self.theta_min = theta_min
         self.theta_max = theta_max
         self.THETAMIN = theta_min if theta_min else 1
-        # Maximum value for neighborhood influence - also called Beta in some papers?
-        self.THETAMAX = theta_max if theta_max else width
 
         # TODO: add feedback messaging if invalid selection. Convert to Enum distances
         self.distance = distance
         self.distance_function = DISTANCE_DICT[distance]
 
-        self.n_iter = 0
-
-        self.q_error_trace = []
-        self.epsilon_trace = []
-
-        self.error_scale = 0
+        check_range("validation_fraction", validation_fraction, 0.0, 1.0, include_high=False)
+        check_range("freeze_fraction", freeze_fraction, 0.0, 1.0)
+        check_range("decay_rate", decay_rate, 0.0, 1.0, include_low=False)
+        self.hit_decay = hit_decay
         self.r_decay = r_decay
-
-        assert 0.0 <= validation_fraction < 1.0, "validation_fraction must be in [0, 1)"
-        assert 0.0 <= freeze_fraction <= 1.0, "freeze_fraction must be in [0, 1]"
+        self.decay_rate = decay_rate
         self.validation_fraction = validation_fraction
         self.patience = patience
         self.min_delta = min_delta
         self.restore_best = restore_best
         self.freeze_fraction = freeze_fraction
+        self.filter_dead_neurons = filter_dead_neurons
+
+        self.reset()
+
+    # -------------    starting state    -------------------------------
+    # ------------------------------------------------------------------
+    def reset(self) -> None:
+        """Return to the state of a new model: nothing learned, no data seen, the generator back at its seed."""
+        self.RNG = np.random.default_rng(self.seed)
+        self.fitted = False
+        self.x_means = None
+        self.x_stds = None
+        self.num_seen_samples = 0
+
+        self.epoch = 0
+        self.weights = None
+        self.error_scale = 0
+        self.q_error_trace = []
+        self.epsilon_trace = []
 
         self.val_error_trace: list[float] = []
         self.best_val_error: float = float("inf")
         self.best_epoch: Optional[int] = None
         self.structure_frozen: bool = False
         self._best_state: Optional[dict] = None
+
+        self.reset_neurons()
+
+    def reset_neurons(self) -> None:
+        """Return to the starting neuron count, neighborhood reach and empty records."""
+        self.adopt_shape(self.start_shape)
+        self.THETAMAX = self.theta_max if self.theta_max else self.width
+        self.hit_map = np.zeros(shape=self.n_neurons)
+        self.neuron_error = np.zeros(shape=self.n_neurons)
+
+    def adopt_shape(self, shape: tuple[int, int]) -> None:
+        """Take on a (rows, cols) lattice and rebuild its distances."""
+        self.network_shape = list(shape)
+        self.height, self.width = shape
+        self.n_neurons = self.height * self.width
+        self.grid_distances = lattice_distances(shape)
 
     def initialize_weights(self, x: NDArray, method="kaiming") -> NDArray:
         """
@@ -187,12 +208,7 @@ class PLSOM(FittedModel):
         _x = copy.deepcopy(x_data)
         self.init_standardize(_x)
         _x = self.standardize(_x)
-
-        if self.weights is not None:
-            pass
-        else:
-            self.weights = self.initialize_weights(_x, method="sample_space")
-
+        self.weights = self.initialize_weights(_x, method="sample_space")
         return _x
 
     def fit(self,
@@ -202,6 +218,8 @@ class PLSOM(FittedModel):
             on_epoch: Optional[Callable[["PLSOM", int], None]] = None,
             ) -> None:
         """
+        Learn from x alone: anything learned before is discarded, see incremental_fit to keep it.
+
         Parameters
         ----------
         on_epoch : optional callback run at the end of every epoch, after after_epoch's own growth/prune decision, as
@@ -209,6 +227,7 @@ class PLSOM(FittedModel):
             itself
         """
         x = np.asarray(x)
+        self.reset()
 
         if self.validation_fraction > 0:
             n_val = max(1, int(len(x) * self.validation_fraction))
@@ -225,53 +244,9 @@ class PLSOM(FittedModel):
         epochs_without_improvement = 0
 
         for step in range(num_iterations):
-            self.RNG.shuffle(_x)
-            # Decay our maximum value of THETA slightly - To  keep the full grid from being pulled back and forth by outliers.
-            self.THETAMAX = max(self.THETAMAX * 0.98, self.THETAMIN)
-
-            # fade the per-neuron records so they track recent activity. Without this a neuron that was dead early
-            # still reads as dead once busy.
-            self.hit_map *= self.hit_decay
-            self.neuron_error *= self.hit_decay
-
             # structural changes freeze for the last freeze_fraction of training
             self.structure_frozen = step >= num_iterations * (1 - self.freeze_fraction)
-
-            bmu_i, bmu_dist = self.calc_bmu(_x[0])
-            # carry the error scale forward across epochs (decayed by r_decay) instead of resetting it to a single
-            # noisy point estimate every epoch
-            self.error_scale = max(
-                self.error_scale * self.r_decay, bmu_dist[bmu_i]
-            )
-
-            error_trace = []
-            epsilon_trace = []
-
-            for sample_i in range(1, _x.shape[0]):
-                _xs = _x[sample_i : sample_i + 1, :]
-
-                bmu_i, sample_distances = self.calc_bmu(_xs)
-                bmu_distance = sample_distances[bmu_i]
-                epsilon = self.calc_epsilon(bmu_distance)
-                theta = self.calc_theta(epsilon)
-                neighborhood = self.calc_neighborhood(theta, bmu_i)
-
-                # neighborhood is shape (n_samples, n_neurons, dimensions)
-                weight_update = epsilon * (
-                    neighborhood.reshape(self.n_neurons, -1) * (_xs - self.weights)
-                )
-
-                self.weights += weight_update
-                self.hit_map[bmu_i] += 1
-                self.neuron_error[bmu_i] += bmu_distance
-
-                error_trace.append(bmu_distance)
-                epsilon_trace.append(epsilon)
-
-            self.q_error_trace.append(np.mean(error_trace))
-            self.epsilon_trace.append(np.mean(epsilon_trace))
-            self.after_epoch(step)
-            self.decay_structure_thresholds()
+            self.train_epoch(_x)
             if on_epoch is not None:
                 on_epoch(self, step)
 
@@ -305,6 +280,102 @@ class PLSOM(FittedModel):
             plot_som_2d(self.weights, self.network_shape, highlight_idx=int(np.argmin(self.hit_map)))
             plot_convergence(self.q_error_trace, self.epsilon_trace)
 
+    def incremental_fit(self, x: NDArray) -> None:
+        """
+        One pass over a new batch, keeping what was learned before. The first call on a new model starts it.
+
+        The running mean and standard deviation take in the batch first (see decay_rate). Growing maps may change
+        structure once per call, judged on the batch and the decayed records.
+
+        Parameters
+        ----------
+        x : (n, input_dim) new samples, at least 2
+        """
+        x = np.asarray(x)
+        if len(x) < 2:
+            raise ValueError(f"incremental_fit needs at least 2 samples, got {len(x)}")
+
+        self.structure_frozen = False
+        if self.weights is None:
+            _x = self.initalize_params(x)
+        else:
+            self.update_scaling(x)
+            _x = self.standardize(x)
+        self.train_epoch(_x)
+        self.fitted = True
+
+    def update_scaling(self, x: NDArray) -> None:
+        """
+        Take a batch into the running mean and standard deviation, and restate the neurons and their records in the
+        new units, so the map stays where it was in the data's own units.
+        """
+        neurons = self.unstandardize(self.weights)
+        spread = self.neuron_distances(self.weights).mean()
+
+        self.num_seen_samples = max(self.num_seen_samples * self.decay_rate, 1.0)
+        update_running_standardize(self, np.mean(x, axis=0), np.std(x, axis=0, ddof=1), len(x))
+
+        self.weights = self.standardize(neurons)
+        if spread > 0:
+            self.rescale_distances(self.neuron_distances(self.weights).mean() / spread)
+
+    def rescale_distances(self, factor: float) -> None:
+        """Restate recorded distances after a change of units."""
+        self.error_scale *= factor
+        self.neuron_error *= factor
+
+    def neuron_distances(self, weights: NDArray) -> NDArray:
+        """(K, K) distances between neurons under the map's own distance function"""
+        return np.stack([self.distance_function(neuron, weights) for neuron in weights])
+
+    def train_epoch(self, _x: NDArray) -> None:
+        """One pass over standardized samples, shuffled in place, then any structural change that is due."""
+        self.RNG.shuffle(_x)
+        # Decay our maximum value of THETA slightly - To  keep the full grid from being pulled back and forth by outliers.
+        self.THETAMAX = max(self.THETAMAX * 0.98, self.THETAMIN)
+
+        # fade the per-neuron records so they track recent activity. Without this a neuron that was dead early
+        # still reads as dead once busy.
+        self.hit_map *= self.hit_decay
+        self.neuron_error *= self.hit_decay
+
+        bmu_i, bmu_dist = self.calc_bmu(_x[0])
+        # carry the error scale forward across epochs (decayed by r_decay) instead of resetting it to a single
+        # noisy point estimate every epoch
+        self.error_scale = max(
+            self.error_scale * self.r_decay, bmu_dist[bmu_i]
+        )
+
+        error_trace = []
+        epsilon_trace = []
+
+        for sample_i in range(1, _x.shape[0]):
+            _xs = _x[sample_i : sample_i + 1, :]
+
+            bmu_i, sample_distances = self.calc_bmu(_xs)
+            bmu_distance = sample_distances[bmu_i]
+            epsilon = self.calc_epsilon(bmu_distance)
+            theta = self.calc_theta(epsilon)
+            neighborhood = self.calc_neighborhood(theta, bmu_i)
+
+            # neighborhood is shape (n_samples, n_neurons, dimensions)
+            weight_update = epsilon * (
+                neighborhood.reshape(self.n_neurons, -1) * (_xs - self.weights)
+            )
+
+            self.weights += weight_update
+            self.hit_map[bmu_i] += 1
+            self.neuron_error[bmu_i] += bmu_distance
+
+            error_trace.append(bmu_distance)
+            epsilon_trace.append(epsilon)
+
+        self.q_error_trace.append(np.mean(error_trace))
+        self.epsilon_trace.append(np.mean(epsilon_trace))
+        self.after_epoch(self.epoch)
+        self.decay_structure_thresholds()
+        self.epoch += 1
+
     def after_epoch(self, step: int) -> None:
         """
         entry point for subclasses that restructure the map between epochs
@@ -322,7 +393,20 @@ class PLSOM(FittedModel):
         """
         Average quantization error per sample assigned to each neuron
         """
-        return self.neuron_error / np.maximum(self.hit_map, 1.0)
+        return mean_error(self.hit_map, self.neuron_error)
+
+    def records(self) -> PrototypeRecords:
+        """The neurons with their hit and error records, as the structure functions take them"""
+        return PrototypeRecords(self.weights, self.hit_map, self.neuron_error)
+
+    def adopt(self, records: PrototypeRecords) -> None:
+        """
+        Take on restructured neurons. BMU distances change scale with the neurons, so the running maximum driving
+        epsilon re-establishes itself
+        """
+        self.weights, self.hit_map, self.neuron_error = records.weights, records.hits, records.errors
+        self.n_neurons = len(self.weights)
+        self.error_scale = 0
 
     def calc_bmu(self, x: NDArray) -> tuple[NDArray | int, NDArray]:
         """
@@ -414,38 +498,6 @@ class PLSOM(FittedModel):
             -self.get_lateral_distance(bmu_i, method=self.neighborhood_method)
             / theta**2
         )
-
-    def _idx_to_grid(self, idx: int) -> tuple[int, int]:
-        """
-        1d vector index to 2d [row, col]. Row major, so the divisor is the
-        column count. Using the row count instead only agrees on square maps.
-        """
-        rows, cols = self.network_shape
-        return (int(idx // cols), int(idx % cols))
-
-    def _grid_to_idx(self, grid_i: tuple[int, int]) -> int:
-        """2d [row, col] back to a 1d index, row major"""
-        rows, cols = self.network_shape
-        return int(grid_i[1] + (grid_i[0] * cols))
-
-    @staticmethod
-    def grid_manhattan_distance(
-        row_a: int, col_a: int, row_b: int, col_b: int
-    ) -> float:
-        """returns the cityblock / manhattan dist between two grid points"""
-        return abs(row_a - row_b) + abs(col_a - col_b)
-
-    def build_grid(self) -> NDArray:
-        """
-        All pairs manhattan distance between lattice positions, shaped (n_neurons, n_neurons).
-        """
-        rows, cols = self.network_shape
-        row_idx, col_idx = np.divmod(np.arange(rows * cols), cols)
-
-        return (
-            np.abs(row_idx[:, None] - row_idx[None, :])
-            + np.abs(col_idx[:, None] - col_idx[None, :])
-        ).astype(float)
 
     def forward(self, x_data: NDArray) -> tuple[NDArray, NDArray]:
         idxs, dist = self.calc_bmu(x_data[:, np.newaxis, :])

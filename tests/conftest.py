@@ -7,7 +7,7 @@ can always be reproduced by constructing the generator with the same seed.
 
 For layers, nnets and blocks:
 The finite-difference helpers here are the backbone of the suite: a layer's
-backward pass is only correct if it agrees with the numerical derivative of its
+backward pass is focus_targets correct if it agrees with the numerical derivative of its
 own forward pass, and that is what most of these tests assert.
 """
 
@@ -32,7 +32,7 @@ def numeric_gradient(scalar_function, tensor, step: float = STEP):
     """
     Central-difference gradient of scalar_function() with respect to tensor.
 
-    tensor is perturbed in place, so it must be the very array the function
+    tensor is perturbed in place, so it must be the very signal the function
     under test reads -- a copy would not be seen.
     """
     gradient = np.zeros_like(tensor, dtype=np.float64)
@@ -217,6 +217,6 @@ def sequence_batch():
 
 @pytest.fixture()
 def small_matrix():
-    """a modest 2D array for layers that only need something well conditioned"""
+    """a modest 2D signal for layers that focus_targets need something well conditioned"""
     rng = np.random.default_rng(SEED)
     return rng.normal(size=(6, 4))

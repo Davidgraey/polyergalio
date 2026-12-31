@@ -11,6 +11,14 @@ from polyergalio.visuals.cluster_visuals import (
     plot_som_2d,
     plot_structure_growth,
 )
+from polyergalio.models.prototype_structure import (
+    GrowthLimits,
+    PoolChange,
+    merge_duplicates,
+    ready_to_restructure,
+    restructure_pool,
+)
+from polyergalio.models.validation import check_range
 from numpy.typing import NDArray
 
 
@@ -43,7 +51,7 @@ class FreePLSOM(PLSOM):
 
     state_names = (
         "n_neurons", "growth_threshold", "last_structural_epoch", "structure_trace",
-        "theta_max_auto", "merge_radius_auto",
+        "theta_max_auto", "merge_radius_auto", "start_neurons",
     )
 
     def __init__(
@@ -70,6 +78,7 @@ class FreePLSOM(PLSOM):
         max_neurons: Optional[int] = None,
         settle_epochs: int = 3,
         merge_radius: Optional[float] = None,
+        decay_rate: float = 1.0,
     ):
         """
 
@@ -78,7 +87,7 @@ class FreePLSOM(PLSOM):
         n_neurons : starting neuron count.
         input_dim, lock_seed, distance, verbose, hit_decay, r_decay,
         validation_fraction, patience, min_delta, restore_best,
-        freeze_fraction, filter_dead_neurons : see PLSOM.
+        freeze_fraction, filter_dead_neurons, decay_rate : see PLSOM.
         theta_min, theta_max : as in PLSOM, but in units of neighborhood RANK rather than lattice/weight-space distance
             Left unset, theta_max is calibrated to the starting neuron count.
         spread_factor : GSOM spread factor in (0, 1). Lower raises the growth threshold and yields fewer neurons.
@@ -100,61 +109,45 @@ class FreePLSOM(PLSOM):
         self.height = None
         self.network_shape = None
         self.grid_distances = None
-        self.weights = None
 
+        self.start_neurons = n_neurons
         self.N_DIMS = input_dim
         self.VERBOSE = True
+        self.verbose = verbose
 
-        self.n_neurons = n_neurons
         # informational only: calc_neighborhood is fully overridden below and
         # never consults this (unlike the base class's grid/dist dispatch)
         self.neighborhood_method = "rank"
         self._last_distances = None
 
-        self.hit_decay = hit_decay
-        self.filter_dead_neurons = filter_dead_neurons
-        self.hit_map = np.zeros(shape=self.n_neurons)
-        self.neuron_error = np.zeros(shape=self.n_neurons)
-        self.verbose = verbose
-
+        # theta is a RANK scale here, not a weight-space distance
         self.theta_min = theta_min
         self.theta_max = theta_max
         self.THETAMIN = theta_min if theta_min else 1
-
-        # theta is a RANK scale here, not a weight-space distance
         self.theta_max_auto = theta_max is None
-        self.THETAMAX = theta_max if theta_max else 1.0
 
         self.distance = distance
         self.distance_function = DISTANCE_DICT[distance]
 
-        self.n_iter = 0
-        self.q_error_trace = []
-        self.epsilon_trace = []
-        self.error_scale = 0
+        check_range("validation_fraction", validation_fraction, 0.0, 1.0, include_high=False)
+        check_range("freeze_fraction", freeze_fraction, 0.0, 1.0)
+        check_range("decay_rate", decay_rate, 0.0, 1.0, include_low=False)
+        self.hit_decay = hit_decay
         self.r_decay = r_decay
-
-        assert 0.0 <= validation_fraction < 1.0, "validation_fraction must be in [0, 1)"
-        assert 0.0 <= freeze_fraction <= 1.0, "freeze_fraction must be in [0, 1]"
+        self.decay_rate = decay_rate
         self.validation_fraction = validation_fraction
         self.patience = patience
         self.min_delta = min_delta
         self.restore_best = restore_best
         self.freeze_fraction = freeze_fraction
+        self.filter_dead_neurons = filter_dead_neurons
 
-        self.val_error_trace: list[float] = []
-        self.best_val_error: float = float("inf")
-        self.best_epoch: Optional[int] = None
-        self.structure_frozen: bool = False
-        self._best_state: Optional[dict] = None
-
-        assert 0.0 < spread_factor < 1.0, "spread_factor must be in (0, 1)"
+        check_range("spread_factor", spread_factor, 0.0, 1.0, include_low=False, include_high=False)
         self.spread_factor = spread_factor
-        self.growth_threshold = -input_dim * np.log(spread_factor)
         self.growth_anneal = growth_anneal
         self.prune_ratio = prune_ratio
         self.min_neurons = min_neurons
-        self.max_neurons = max_neurons if max_neurons else 4 * self.n_neurons
+        self.max_neurons = max_neurons if max_neurons else 4 * n_neurons
         self.settle_epochs = settle_epochs
 
         # scaled to the weights' own spread once it's known (initalize_params),
@@ -162,7 +155,19 @@ class FreePLSOM(PLSOM):
         self.merge_radius_auto = merge_radius is None
         self.merge_radius = merge_radius if merge_radius else 1e-3
 
-        self.last_structural_epoch = -settle_epochs
+        self.reset()
+
+    def reset_neurons(self) -> None:
+        """
+        Return to the starting neuron count and growth threshold, with empty records and no structural changes on
+        record. THETAMAX is set here only when given; otherwise initalize_params calibrates it
+        """
+        self.n_neurons = self.start_neurons
+        self.THETAMAX = self.theta_max if self.theta_max else 1.0
+        self.hit_map = np.zeros(shape=self.n_neurons)
+        self.neuron_error = np.zeros(shape=self.n_neurons)
+        self.growth_threshold = -self.input_dim * np.log(self.spread_factor)
+        self.last_structural_epoch = -self.settle_epochs
         self.structure_trace: list[tuple[int, str, int]] = []
 
     def initalize_params(self, x_data: NDArray) -> NDArray:
@@ -193,180 +198,41 @@ class FreePLSOM(PLSOM):
         ranks = np.argsort(np.argsort(self._last_distances))
         return np.exp(-ranks / theta)
 
-    # -------------    the grow / prune phase    --------------------
+    # -------------    structural changes    ------------------------
     # ---------------------------------------------------------------
+    def rescale_distances(self, factor: float) -> None:
+        """As PLSOM, with the merge radius when it was calibrated to the weights rather than given"""
+        super().rescale_distances(factor)
+        if self.merge_radius_auto:
+            self.merge_radius *= factor
+
+    def restructure(self, step: int) -> Optional[PoolChange]:
+        """The structural change due this epoch, or None. Merging runs even while the structure is frozen."""
+        merged = merge_duplicates(self.records(), self.min_neurons, self.merge_radius, self.neuron_distances)
+        if merged is not None:
+            return merged
+        if not ready_to_restructure(step, self.last_structural_epoch, self.settle_epochs, self.structure_frozen):
+            return None
+        limits = GrowthLimits(self.growth_threshold, self.prune_ratio, self.max_neurons, self.THETAMIN)
+        return restructure_pool(self.records(), limits, self.min_neurons, self.neuron_distances, self.RNG)
+
     def after_epoch(self, step: int) -> None:
         """
-        Merging duplicates, growth and pruning runs every epoch, ahead of annealing and decay of hyperparameters
+        At most one structural change per epoch, ahead of annealing and decay of hyperparameters
         """
         if self.weights is None:
             return
-
-        merged = self.merge_duplicates()
-        if merged:
-            self.structure_trace.append((step, "merge", self.n_neurons))
-            self.last_structural_epoch = step
+        change = self.restructure(step)
+        if change is None:
             return
 
-        if self.structure_frozen:
-            return
-
-        if step - self.last_structural_epoch < self.settle_epochs:
-            return
-
-        errors = self.mean_neuron_error()
-        if (
-            errors.max() > self.growth_threshold
-            and self.n_neurons + 1 <= self.max_neurons
-        ):
-            self.grow_neuron(int(np.argmax(errors)))
-            self.structure_trace.append((step, "grow", self.n_neurons))
-            self.last_structural_epoch = step
-            return
-
-        candidate = self.pick_prune_site()
-        if candidate is not None:
-            self.prune_neuron(candidate)
-            self.structure_trace.append((step, "prune", self.n_neurons))
-            self.last_structural_epoch = step
-            return
-
-        dead = self.pick_dead_site()
-        if dead is not None:
-            self.reinit_neuron(dead)
-            self.structure_trace.append((step, "reinit", self.n_neurons))
-            self.last_structural_epoch = step
+        self.adopt(change.records)
+        self.structure_trace.append((step, change.event.value, self.n_neurons))
+        self.last_structural_epoch = step
 
     def decay_structure_thresholds(self) -> None:
         """make growth progressively harder to trigger as training proceeds"""
         self.growth_threshold *= self.growth_anneal
-
-    def nearest_neighbor(self, index: int) -> int:
-        """the closest other neuron to this one, in x's unit space"""
-        distances = self.distance_function(self.weights[index], self.weights)
-        distances = np.asarray(distances, dtype=float).copy()
-        distances[index] = np.inf
-        return int(np.argmin(distances))
-
-    def pick_duplicate_site(self) -> Optional[int]:
-        """
-        One neuron of the closest pair in x's unit space.
-        The colder (less recently active) of the two is returned; merging / absorbing the other
-        """
-        if self.n_neurons <= self.min_neurons:
-            return None
-
-        best_dist = np.inf
-        best_pair = None
-        for i in range(self.n_neurons):
-            j = self.nearest_neighbor(i)
-            d = self.distance_function(self.weights[i], self.weights[j : j + 1])[0]
-            if d < best_dist:
-                best_dist = d
-                best_pair = (i, j)
-
-        if best_pair is None or best_dist >= self.merge_radius:
-            return None
-
-        i, j = best_pair
-        return i if self.hit_map[i] < self.hit_map[j] else j
-
-    def merge_duplicates(self) -> int:
-        """
-        Drop every neuron currently collapsed onto a near-duplicate of another, one at a time (removing one changes
-        who's nearest to everyone else).
-
-        Returns a count of how many neurons were removed.
-        """
-        removed = 0
-        while True:
-            duplicate = self.pick_duplicate_site()
-            if duplicate is None:
-                break
-            self.prune_neuron(duplicate)
-            removed += 1
-        return removed
-
-    def pick_prune_site(self) -> Optional[int]:
-        """
-        Get the coldest neuron
-        """
-        if self.n_neurons <= self.min_neurons:
-            return None
-
-        average = self.hit_map.mean()
-        if average <= 0:
-            return None
-
-        candidate = int(np.argmin(self.hit_map))
-        if self.hit_map[candidate] < self.prune_ratio * average:
-            return candidate
-        return None
-
-    def pick_dead_site(self) -> Optional[int]:
-        """
-        The coldest neuron, when it's cold enough that pick_prune_site would drop it but min_neurons blocks it.
-
-        We could reinit the target instead of pruning, so a neuron stuck at the floor doesn't sit unused for the rest of
-            training. This might not be necessary
-        """
-        if self.n_neurons > self.min_neurons:
-            return None
-
-        average = self.hit_map.mean()
-        if average <= 0:
-            return None
-
-        candidate = int(np.argmin(self.hit_map))
-        if self.hit_map[candidate] < self.prune_ratio * average:
-            return candidate
-        return None
-
-    # --------------    Structural Modifications    --------------------
-    # -----------------------------------------------------------------
-    def grow_neuron(self, worst: int) -> None:
-        """
-        Split the worst neuron: insert a new neuron interpolated between it and its nearest neighbor in x's unit space,
-            and relieve both parents so neither immediately triggers the next growth event.
-        """
-        nearest = self.nearest_neighbor(worst)
-
-        new_weight = 0.5 * (self.weights[worst] + self.weights[nearest])
-        new_hits = 0.5 * (self.hit_map[worst] + self.hit_map[nearest])
-
-        self.weights = np.vstack([self.weights, new_weight[None, :]])
-        self.hit_map = np.append(self.hit_map, new_hits)
-        self.neuron_error = np.append(self.neuron_error, 0.0)
-
-        self.neuron_error[worst] *= 0.5
-        self.neuron_error[nearest] *= 0.5
-
-        self.n_neurons += 1
-        # changing the neuron count changes the scale of BMU distances, so the running maximum driving epsilon has to
-        # re-establish itself
-        self.error_scale = 0
-
-    def prune_neuron(self, index: int) -> None:
-        """drop a single neuron"""
-        self.weights = np.delete(self.weights, index, axis=0)
-        self.hit_map = np.delete(self.hit_map, index)
-        self.neuron_error = np.delete(self.neuron_error, index)
-
-        self.n_neurons -= 1
-        self.error_scale = 0
-
-    def reinit_neuron(self, index: int) -> None:
-        """
-        Reinitialize a neuron stuck at the size floor: relocate it next to the neuron with the worst mean error instead
-            of leaving it unused, and clear its hit/error records so it isn't inhibited by its past performance
-        """
-        worst = int(np.argmax(self.mean_neuron_error()))
-        self.weights[index] = self.weights[worst] + self.RNG.uniform(
-            -self.THETAMIN, self.THETAMIN, size=self.weights[index].shape
-        )
-        self.hit_map[index] = 0.0
-        self.neuron_error[index] = 0.0
-        self.error_scale = 0
 
     def predict(self, x: NDArray, n_clusters: int, verbose: bool = False) -> NDArray:
         """
